@@ -15,7 +15,7 @@ the game present at the display rate and interpolates what is drawn between
 simulation ticks. Simulation timing, physics, scripts, AI, animation events,
 and audio are not changed.
 
-Version `1.0.0` covers:
+Version `1.1.0` covers:
 
 - render unlock through the engine's own `LimitFPS` gate;
 - camera interpolation, including matrix-mode authored cameras;
@@ -26,7 +26,12 @@ Version `1.0.0` covers:
 - menu, pause-menu, and terminal cursors.
 
 Not covered: particles, screen effects, and mouse look with the game's Smooth
-Mouse option enabled. Developed and tested against the GOG build only.
+Mouse option enabled.
+
+Supported executables: the GOG `Soma.exe`, and the Steam `Soma.exe` and
+`Soma_NoSteam.exe` (the latter is identical to the GOG executable). The Steam
+`Soma.exe` has its own signatures for the five game-code functions whose
+compiled form differs; the log names the build that was recognized.
 
 Runtime mappings use a strict wildcard scanner plus independent structural
 validation. Missing or ambiguous evidence fails closed before a hook is

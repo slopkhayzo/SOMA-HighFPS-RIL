@@ -1,5 +1,7 @@
 #pragma once
 
+#include "code_build.h"
+
 #include <Windows.h>
 
 #include <cstdint>
@@ -49,6 +51,7 @@ struct RuntimeMappings {
 struct MappingResult {
     bool ok = false;
     RuntimeMappings mappings{};
+    mapping::CodeBuild codeBuild = mapping::CodeBuild::gog;
     std::wstring error;
 };
 

@@ -16,6 +16,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace soma::target {
@@ -92,6 +93,40 @@ LocatedPattern FindAcrossRegions(const std::vector<ExecutableRegion>& regions,
         located.status = signature::MatchStatus::unique;
         located.address = region.begin + match.offset;
         located.regionEnd = region.begin + region.size;
+    }
+    return located;
+}
+
+struct LocatedEntry {
+    signature::MatchStatus status = signature::MatchStatus::noMatch;
+    bool malformed = false;
+    const std::uint8_t* address = nullptr;
+    std::size_t alternative = 0;
+};
+
+// Searches every per-build alternative of an entry signature. A hit for more
+// than one alternative is ambiguous, like a repeated hit for one.
+LocatedEntry FindEntryAcrossRegions(
+    const std::vector<ExecutableRegion>& regions,
+    const std::span<const std::string_view> alternatives) {
+    LocatedEntry located{};
+    for (std::size_t index = 0; index < alternatives.size(); ++index) {
+        const auto parsed = signature::Parse(alternatives[index]);
+        if (parsed.status != signature::ParseStatus::valid) {
+            located.malformed = true;
+            return located;
+        }
+        const LocatedPattern match = FindAcrossRegions(regions, parsed.pattern);
+        if (match.status == signature::MatchStatus::noMatch) continue;
+        if (match.status == signature::MatchStatus::ambiguous ||
+            located.status == signature::MatchStatus::unique) {
+            located.status = signature::MatchStatus::ambiguous;
+            located.address = nullptr;
+            return located;
+        }
+        located.status = signature::MatchStatus::unique;
+        located.address = match.address;
+        located.alternative = index;
     }
     return located;
 }
@@ -287,14 +322,12 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
         return result;
     }
 
-    const auto handsPattern =
-        signature::Parse(mapping::HandsSetMatrixEntryPattern());
-    if (handsPattern.status != signature::ParseStatus::valid) {
+    const LocatedEntry handsSetMatrix = FindEntryAcrossRegions(
+        regions, mapping::HandsSetMatrixEntryPatterns());
+    if (handsSetMatrix.malformed) {
         result.error = L"Internal iLuxEntity::SetMatrix signature is malformed.";
         return result;
     }
-    const LocatedPattern handsSetMatrix =
-        FindAcrossRegions(regions, handsPattern.pattern);
     if (handsSetMatrix.status == signature::MatchStatus::noMatch) {
         result.error = L"iLuxEntity::SetMatrix signature was not found.";
         return result;
@@ -319,14 +352,12 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
         return result;
     }
 
-    const auto attachmentPattern =
-        signature::Parse(mapping::AttachmentUpdateEntryPattern());
-    if (attachmentPattern.status != signature::ParseStatus::valid) {
+    const LocatedEntry attachmentUpdate = FindEntryAcrossRegions(
+        regions, mapping::AttachmentUpdateEntryPatterns());
+    if (attachmentUpdate.malformed) {
         result.error = L"Internal iLuxEntity::UpdateEntityAttachment signature is malformed.";
         return result;
     }
-    const LocatedPattern attachmentUpdate =
-        FindAcrossRegions(regions, attachmentPattern.pattern);
     if (attachmentUpdate.status == signature::MatchStatus::noMatch) {
         result.error = L"iLuxEntity::UpdateEntityAttachment signature was not found.";
         return result;
@@ -420,14 +451,12 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
         return result;
     }
 
-    const auto subMeshPattern =
-        signature::Parse(mapping::SubMeshGetModelMatrixEntryPattern());
-    if (subMeshPattern.status != signature::ParseStatus::valid) {
+    const LocatedEntry subMeshGetModelMatrix = FindEntryAcrossRegions(
+        regions, mapping::SubMeshGetModelMatrixEntryPatterns());
+    if (subMeshGetModelMatrix.malformed) {
         result.error = L"Internal cSubMeshEntity::GetModelMatrix signature is malformed.";
         return result;
     }
-    const LocatedPattern subMeshGetModelMatrix =
-        FindAcrossRegions(regions, subMeshPattern.pattern);
     if (subMeshGetModelMatrix.status == signature::MatchStatus::noMatch) {
         result.error = L"cSubMeshEntity::GetModelMatrix signature was not found.";
         return result;
@@ -453,14 +482,12 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
         return result;
     }
 
-    const auto propUpdatePattern =
-        signature::Parse(mapping::LuxPropOnUpdateEntryPattern());
-    if (propUpdatePattern.status != signature::ParseStatus::valid) {
+    const LocatedEntry luxPropOnUpdate = FindEntryAcrossRegions(
+        regions, mapping::LuxPropOnUpdateEntryPatterns());
+    if (luxPropOnUpdate.malformed) {
         result.error = L"Internal cLuxProp::OnUpdate signature is malformed.";
         return result;
     }
-    const LocatedPattern luxPropOnUpdate =
-        FindAcrossRegions(regions, propUpdatePattern.pattern);
     if (luxPropOnUpdate.status == signature::MatchStatus::noMatch) {
         result.error = L"cLuxProp::OnUpdate signature was not found.";
         return result;
@@ -486,14 +513,12 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
         return result;
     }
 
-    const auto agentUpdatePattern =
-        signature::Parse(mapping::AgentOnUpdateEntryPattern());
-    if (agentUpdatePattern.status != signature::ParseStatus::valid) {
+    const LocatedEntry luxAgentOnUpdate = FindEntryAcrossRegions(
+        regions, mapping::AgentOnUpdateEntryPatterns());
+    if (luxAgentOnUpdate.malformed) {
         result.error = L"Internal cLuxAgent::OnUpdate signature is malformed.";
         return result;
     }
-    const LocatedPattern luxAgentOnUpdate =
-        FindAcrossRegions(regions, agentUpdatePattern.pattern);
     if (luxAgentOnUpdate.status == signature::MatchStatus::noMatch) {
         result.error = L"cLuxAgent::OnUpdate signature was not found.";
         return result;
@@ -651,6 +676,17 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
         return result;
     }
 
+    // The game-code entries must all name one build: a mix would be an
+    // executable whose layouts were never validated.
+    const std::size_t build = handsSetMatrix.alternative;
+    if (attachmentUpdate.alternative != build ||
+        subMeshGetModelMatrix.alternative != build ||
+        luxPropOnUpdate.alternative != build ||
+        luxAgentOnUpdate.alternative != build) {
+        result.error = L"Game-code signatures match different executable builds.";
+        return result;
+    }
+
     result.mappings.engineRun = entryAddress;
     result.mappings.updaterRunMessage = dispatchAddress;
     result.mappings.engineMicroseconds = clockAddress;
@@ -673,6 +709,7 @@ MappingResult ResolveRuntimeMappings(const HMODULE executable) noexcept {
     result.mappings.limitFpsOffset = evidence.limitFpsOffset;
     result.mappings.engineTimerOffset = evidence.engineTimerOffset;
     result.mappings.viewportCameraOffset = viewportEvidence.cameraOffset;
+    result.codeBuild = static_cast<mapping::CodeBuild>(build);
     result.ok = true;
     return result;
 }

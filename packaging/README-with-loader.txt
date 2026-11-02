@@ -20,7 +20,7 @@ What it smooths
 
 Requirements
 ------------
-- SOMA for Windows. Developed and tested on the GOG build only. At startup
+- SOMA for Windows, GOG or Steam (Soma.exe or Soma_NoSteam.exe). At startup
   the fix checks the game code it depends on and switches itself off if
   anything does not match, so an unsupported build runs as if it were not
   installed.

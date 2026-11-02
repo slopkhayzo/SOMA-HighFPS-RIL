@@ -2,8 +2,11 @@
 
 #include "signature_scan.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -34,16 +37,25 @@ void Insert(std::vector<std::uint8_t>& destination,
 
 int main() {
     using soma::mapping::AgentValidationStatus;
-    std::vector<std::uint8_t> code(
-        soma::mapping::kAgentOnUpdateInspectionBytes, 0xcc);
-    Insert(code, soma::mapping::AgentOnUpdateEntryPattern());
-    Expect(soma::mapping::ValidateAgentOnUpdate(code) ==
-               AgentValidationStatus::valid,
-           "exact cLuxAgent::OnUpdate entry should validate");
-    code[10] = 0x35;
-    Expect(soma::mapping::ValidateAgentOnUpdate(code) ==
-               AgentValidationStatus::entryMismatch,
-           "different agent state field should fail closed");
+    // Per build: low byte of the agent timer field (0x934) in its first read.
+    constexpr std::array<std::size_t, soma::mapping::kCodeBuildCount>
+        kTimerFieldByte{10, 53};
+    for (std::size_t build = 0; build < soma::mapping::kCodeBuildCount;
+         ++build) {
+        const std::string label = " (build " + std::to_string(build) + ")";
+        std::vector<std::uint8_t> code(
+            soma::mapping::kAgentOnUpdateInspectionBytes, 0xcc);
+        Insert(code, soma::mapping::AgentOnUpdateEntryPatterns()[build]);
+        Expect(soma::mapping::ValidateAgentOnUpdate(code) ==
+                   AgentValidationStatus::valid,
+               "exact cLuxAgent::OnUpdate entry should validate" + label);
+        Expect(code[kTimerFieldByte[build]] == 0x34,
+               "agent timer byte offset" + label);
+        code[kTimerFieldByte[build]] = 0x35;
+        Expect(soma::mapping::ValidateAgentOnUpdate(code) ==
+                   AgentValidationStatus::entryMismatch,
+               "different agent state field should fail closed" + label);
+    }
 
     std::vector<std::uint8_t> shortCode(32, 0xcc);
     Expect(soma::mapping::ValidateAgentOnUpdate(shortCode) ==

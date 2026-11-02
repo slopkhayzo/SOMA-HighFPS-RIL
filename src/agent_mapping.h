@@ -1,5 +1,7 @@
 #pragma once
 
+#include "code_build.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -7,7 +9,7 @@
 
 namespace soma::mapping {
 
-inline constexpr std::size_t kAgentOnUpdateInspectionBytes = 0x40;
+inline constexpr std::size_t kAgentOnUpdateInspectionBytes = 0x80;
 
 enum class AgentValidationStatus {
     valid,
@@ -16,7 +18,9 @@ enum class AgentValidationStatus {
     entryMismatch,
 };
 
-[[nodiscard]] std::string_view AgentOnUpdateEntryPattern() noexcept;
+// Indexed by CodeBuild.
+[[nodiscard]] std::span<const std::string_view, kCodeBuildCount>
+AgentOnUpdateEntryPatterns() noexcept;
 [[nodiscard]] AgentValidationStatus ValidateAgentOnUpdate(
     std::span<const std::uint8_t> code) noexcept;
 [[nodiscard]] std::string_view Describe(AgentValidationStatus status) noexcept;

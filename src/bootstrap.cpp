@@ -234,7 +234,9 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
                     L", timer offset=" +
                     Hex(runtimeMappings.mappings.engineTimerOffset) +
                     L", viewport camera offset=" +
-                    Hex(runtimeMappings.mappings.viewportCameraOffset));
+                    Hex(runtimeMappings.mappings.viewportCameraOffset) +
+                    L", game code=" +
+                    std::wstring(mapping::Describe(runtimeMappings.codeBuild)));
         }
     }
 

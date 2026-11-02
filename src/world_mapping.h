@@ -1,5 +1,7 @@
 #pragma once
 
+#include "code_build.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -7,7 +9,7 @@
 
 namespace soma::mapping {
 
-inline constexpr std::size_t kLuxPropOnUpdateInspectionBytes = 0x40;
+inline constexpr std::size_t kLuxPropOnUpdateInspectionBytes = 0x80;
 inline constexpr std::size_t kLuxPropBodiesBeginOffset = 0x930;
 inline constexpr std::size_t kLuxPropBodiesEndOffset = 0x938;
 inline constexpr std::size_t kLuxPropBodiesCapacityOffset = 0x940;
@@ -28,7 +30,9 @@ struct PropBodyVector {
     void* const* capacity = nullptr;
 };
 
-[[nodiscard]] std::string_view LuxPropOnUpdateEntryPattern() noexcept;
+// Indexed by CodeBuild.
+[[nodiscard]] std::span<const std::string_view, kCodeBuildCount>
+LuxPropOnUpdateEntryPatterns() noexcept;
 [[nodiscard]] WorldValidationStatus ValidateLuxPropOnUpdate(
     std::span<const std::uint8_t> code) noexcept;
 [[nodiscard]] bool ValidatePropBodyVector(const PropBodyVector& vector,

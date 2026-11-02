@@ -117,4 +117,24 @@ MatchResult FindUnique(const std::span<const std::uint8_t> haystack,
     return result;
 }
 
+EntryMatch MatchEntry(const std::span<const std::uint8_t> code,
+                      const std::span<const std::string_view> alternatives) {
+    EntryMatch result{};
+    std::size_t matches = 0;
+    for (std::size_t index = 0; index < alternatives.size(); ++index) {
+        const auto parsed = Parse(alternatives[index]);
+        if (parsed.status != ParseStatus::valid) {
+            result.status = EntryStatus::malformed;
+            return result;
+        }
+        const auto match = FindUnique(code, parsed.pattern);
+        if (match.status == MatchStatus::unique && match.offset == 0) {
+            ++matches;
+            result.alternative = index;
+        }
+    }
+    result.status = matches == 1 ? EntryStatus::matched : EntryStatus::mismatch;
+    return result;
+}
+
 } // namespace soma::signature

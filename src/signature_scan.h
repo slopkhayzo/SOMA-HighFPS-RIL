@@ -41,8 +41,25 @@ struct MatchResult {
     std::size_t count = 0;
 };
 
+enum class EntryStatus {
+    matched,
+    mismatch,
+    malformed,
+};
+
+struct EntryMatch {
+    EntryStatus status = EntryStatus::mismatch;
+    std::size_t alternative = 0;
+};
+
 [[nodiscard]] ParseResult Parse(std::string_view text);
 [[nodiscard]] MatchResult FindUnique(std::span<const std::uint8_t> haystack,
                                      const Pattern& pattern) noexcept;
+// Entry signatures come in per-build alternatives. `code` matches when exactly
+// one alternative occurs in it once, at offset 0; two matching alternatives
+// are a mismatch, so the build stays unambiguous.
+[[nodiscard]] EntryMatch MatchEntry(
+    std::span<const std::uint8_t> code,
+    std::span<const std::string_view> alternatives);
 
 } // namespace soma::signature

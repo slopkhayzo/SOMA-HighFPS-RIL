@@ -2,6 +2,7 @@
 
 #include "signature_scan.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 
@@ -17,10 +18,24 @@ constexpr std::string_view kLuxPropOnUpdateEntry =
     "48 8B D9 0F 28 F9 39 B1 70 04 00 00 0F 84 ?? ?? ?? ?? "
     "E8 ?? ?? ?? ?? 0F 28 CF 48 8B CB E8 ?? ?? ?? ??";
 
+// Steam Soma.exe, RVA 0x180040 (cLuxProp vtable slot 32 in both builds): /GS
+// and EH prologue, then the same active-state access and first two calls.
+constexpr std::string_view kLuxPropOnUpdateSteamEntry =
+    "48 8B C4 57 48 81 EC 90 00 00 00 48 C7 44 24 20 FE FF FF FF "
+    "48 89 58 18 48 89 70 20 0F 29 70 E8 0F 29 78 D8 44 0F 29 40 C8 "
+    "48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 50 "
+    "0F 28 F9 48 8B D9 33 F6 45 0F 57 C0 "
+    "39 B1 70 04 00 00 0F 84 ?? ?? ?? ?? "
+    "E8 ?? ?? ?? ?? 0F 28 CF 48 8B CB E8 ?? ?? ?? ??";
+
+constexpr std::array<std::string_view, kCodeBuildCount> kLuxPropOnUpdateEntries{
+    kLuxPropOnUpdateEntry, kLuxPropOnUpdateSteamEntry};
+
 } // namespace
 
-std::string_view LuxPropOnUpdateEntryPattern() noexcept {
-    return kLuxPropOnUpdateEntry;
+std::span<const std::string_view, kCodeBuildCount>
+LuxPropOnUpdateEntryPatterns() noexcept {
+    return kLuxPropOnUpdateEntries;
 }
 
 WorldValidationStatus ValidateLuxPropOnUpdate(
@@ -28,16 +43,14 @@ WorldValidationStatus ValidateLuxPropOnUpdate(
     if (code.size() < kLuxPropOnUpdateInspectionBytes) {
         return WorldValidationStatus::windowTooSmall;
     }
-    const auto pattern = signature::Parse(kLuxPropOnUpdateEntry);
-    if (pattern.status != signature::ParseStatus::valid) {
+    switch (signature::MatchEntry(code.first(kLuxPropOnUpdateInspectionBytes),
+                                  kLuxPropOnUpdateEntries).status) {
+    case signature::EntryStatus::matched: return WorldValidationStatus::valid;
+    case signature::EntryStatus::malformed:
         return WorldValidationStatus::malformedPattern;
+    case signature::EntryStatus::mismatch: break;
     }
-    const auto match = signature::FindUnique(
-        code.first(kLuxPropOnUpdateInspectionBytes), pattern.pattern);
-    if (match.status != signature::MatchStatus::unique || match.offset != 0) {
-        return WorldValidationStatus::entryMismatch;
-    }
-    return WorldValidationStatus::valid;
+    return WorldValidationStatus::entryMismatch;
 }
 
 bool ValidatePropBodyVector(const PropBodyVector& vector,

@@ -1,6 +1,7 @@
 #include "signature_scan.h"
 #include "world_mapping.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -42,20 +43,31 @@ int main() {
     static_assert(soma::mapping::kLuxPropMeshOffset == 0x9f8);
     static_assert(soma::mapping::kPhysicsBodyIsRagdollOffset == 0x24b);
 
-    std::vector<std::uint8_t> code(
-        soma::mapping::kLuxPropOnUpdateInspectionBytes, 0xcc);
-    Insert(code, 0, soma::mapping::LuxPropOnUpdateEntryPattern());
-    Expect(soma::mapping::ValidateLuxPropOnUpdate(code) ==
-               WorldValidationStatus::valid,
-           "exact cLuxProp update entry should validate");
-    code[36] = 0x71;
-    Expect(soma::mapping::ValidateLuxPropOnUpdate(code) ==
-               WorldValidationStatus::entryMismatch,
-           "different active-state field should fail closed");
-    Expect(soma::mapping::ValidateLuxPropOnUpdate(
-               std::span<const std::uint8_t>(code).first(32)) ==
-               WorldValidationStatus::windowTooSmall,
-           "short prop-update window should fail closed");
+    // Per build: a byte of the active-state access (`cmp [rcx+470h],esi`).
+    constexpr std::array<std::size_t, soma::mapping::kCodeBuildCount>
+        kActiveStateByte{36, 70};
+    constexpr std::array<std::uint8_t, soma::mapping::kCodeBuildCount>
+        kActiveStateValue{0x39, 0x70};
+    for (std::size_t build = 0; build < soma::mapping::kCodeBuildCount;
+         ++build) {
+        const std::string label = " (build " + std::to_string(build) + ")";
+        std::vector<std::uint8_t> code(
+            soma::mapping::kLuxPropOnUpdateInspectionBytes, 0xcc);
+        Insert(code, 0, soma::mapping::LuxPropOnUpdateEntryPatterns()[build]);
+        Expect(soma::mapping::ValidateLuxPropOnUpdate(code) ==
+                   WorldValidationStatus::valid,
+               "exact cLuxProp update entry should validate" + label);
+        Expect(code[kActiveStateByte[build]] == kActiveStateValue[build],
+               "active-state byte offset" + label);
+        code[kActiveStateByte[build]] = 0x71;
+        Expect(soma::mapping::ValidateLuxPropOnUpdate(code) ==
+                   WorldValidationStatus::entryMismatch,
+               "different active-state field should fail closed" + label);
+        Expect(soma::mapping::ValidateLuxPropOnUpdate(
+                   std::span<const std::uint8_t>(code).first(32)) ==
+                   WorldValidationStatus::windowTooSmall,
+               "short prop-update window should fail closed" + label);
+    }
 
     alignas(void*) std::uint8_t storage[16 * sizeof(void*)]{};
     std::size_t count = 0;

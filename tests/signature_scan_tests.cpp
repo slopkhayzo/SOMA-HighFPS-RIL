@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -59,6 +60,30 @@ int main() {
            "non-hex token should be rejected");
     Expect(soma::signature::Parse("48?8B").status == ParseStatus::invalidToken,
            "joined tokens should be rejected");
+
+    using soma::signature::EntryStatus;
+    constexpr std::array<std::uint8_t, 6> entry{0x40, 0x53, 0x48, 0x83, 0xCC, 0xCC};
+    constexpr std::array<std::string_view, 2> builds{"48 8B C4", "40 53 48 83"};
+    const auto second = soma::signature::MatchEntry(entry, builds);
+    Expect(second.status == EntryStatus::matched && second.alternative == 1,
+           "the second build's entry should match");
+    constexpr std::array<std::string_view, 2> notAtEntry{"53 48", "AA"};
+    Expect(soma::signature::MatchEntry(entry, notAtEntry).status ==
+               EntryStatus::mismatch,
+           "a pattern found past offset 0 is not an entry match");
+    constexpr std::array<std::string_view, 2> both{"40 53", "40 ?? 48"};
+    Expect(soma::signature::MatchEntry(entry, both).status ==
+               EntryStatus::mismatch,
+           "two matching builds should fail closed");
+    constexpr std::array<std::uint8_t, 3> twice{0xAB, 0xAB, 0xCC};
+    constexpr std::array<std::string_view, 2> repeatedEntry{"AB", "DE AD"};
+    Expect(soma::signature::MatchEntry(twice, repeatedEntry).status ==
+               EntryStatus::mismatch,
+           "a repeated entry pattern should fail closed");
+    constexpr std::array<std::string_view, 2> malformed{"40 53", "XYZ"};
+    Expect(soma::signature::MatchEntry(entry, malformed).status ==
+               EntryStatus::malformed,
+           "a malformed alternative should be reported");
 
     if (g_failures != 0) {
         std::cerr << g_failures << " signature scanner assertion(s) failed\n";

@@ -2,6 +2,7 @@
 #include "signature_scan.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -41,35 +42,53 @@ int main() {
     static_assert(soma::mapping::kLuxEntityNameOffset == 0x120);
     static_assert(soma::mapping::kSubMeshOwnerOffset == 0x1c8);
     static_assert(soma::mapping::kMeshSkinningVectorsOffset == 0x360);
-    std::vector<std::uint8_t> code(
-        soma::mapping::kHandsSetMatrixInspectionBytes, 0xcc);
-    Insert(code, 0, soma::mapping::HandsSetMatrixEntryPattern());
-    Expect(soma::mapping::ValidateHandsSetMatrix(code) ==
-               HandsValidationStatus::valid,
-           "exact setter entry should validate");
+    // Per build: offset of the virtual-slot byte (0x140) in the setter entry.
+    constexpr std::array<std::size_t, soma::mapping::kCodeBuildCount>
+        kSetterSlotByte{24, 21};
+    for (std::size_t build = 0; build < soma::mapping::kCodeBuildCount;
+         ++build) {
+        const std::string label = " (build " + std::to_string(build) + ")";
+        std::vector<std::uint8_t> code(
+            soma::mapping::kHandsSetMatrixInspectionBytes, 0xcc);
+        Insert(code, 0, soma::mapping::HandsSetMatrixEntryPatterns()[build]);
+        Expect(soma::mapping::ValidateHandsSetMatrix(code) ==
+                   HandsValidationStatus::valid,
+               "exact setter entry should validate" + label);
 
-    auto changedVirtualSlot = code;
-    changedVirtualSlot[24] = 0x48;
-    Expect(soma::mapping::ValidateHandsSetMatrix(changedVirtualSlot) ==
-               HandsValidationStatus::entryMismatch,
-           "different virtual setter slot should fail closed");
+        auto changedVirtualSlot = code;
+        Expect(changedVirtualSlot[kSetterSlotByte[build]] == 0x40,
+               "setter slot byte offset" + label);
+        changedVirtualSlot[kSetterSlotByte[build]] = 0x48;
+        Expect(soma::mapping::ValidateHandsSetMatrix(changedVirtualSlot) ==
+                   HandsValidationStatus::entryMismatch,
+               "different virtual setter slot should fail closed" + label);
+    }
 
     std::vector<std::uint8_t> shortCode(32, 0xcc);
     Expect(soma::mapping::ValidateHandsSetMatrix(shortCode) ==
                HandsValidationStatus::windowTooSmall,
            "short setter window should fail closed");
 
-    std::vector<std::uint8_t> attachmentCode(
-        soma::mapping::kAttachmentUpdateInspectionBytes, 0xcc);
-    Insert(attachmentCode, 0,
-           soma::mapping::AttachmentUpdateEntryPattern());
-    Expect(soma::mapping::ValidateAttachmentUpdate(attachmentCode) ==
-               HandsValidationStatus::valid,
-           "exact attachment update entry should validate");
-    attachmentCode[25] = 0x41;
-    Expect(soma::mapping::ValidateAttachmentUpdate(attachmentCode) ==
-               HandsValidationStatus::entryMismatch,
-           "different attachment-state field should fail closed");
+    // Per build: offset of the high byte of the attached-parent field (0x740).
+    constexpr std::array<std::size_t, soma::mapping::kCodeBuildCount>
+        kAttachmentFieldByte{25, 86};
+    for (std::size_t build = 0; build < soma::mapping::kCodeBuildCount;
+         ++build) {
+        const std::string label = " (build " + std::to_string(build) + ")";
+        std::vector<std::uint8_t> attachmentCode(
+            soma::mapping::kAttachmentUpdateInspectionBytes, 0xcc);
+        Insert(attachmentCode, 0,
+               soma::mapping::AttachmentUpdateEntryPatterns()[build]);
+        Expect(soma::mapping::ValidateAttachmentUpdate(attachmentCode) ==
+                   HandsValidationStatus::valid,
+               "exact attachment update entry should validate" + label);
+        Expect(attachmentCode[kAttachmentFieldByte[build]] == 0x07,
+               "attachment field byte offset" + label);
+        attachmentCode[kAttachmentFieldByte[build]] = 0x41;
+        Expect(soma::mapping::ValidateAttachmentUpdate(attachmentCode) ==
+                   HandsValidationStatus::entryMismatch,
+               "different attachment-state field should fail closed" + label);
+    }
 
     std::vector<std::uint8_t> meshCode(
         soma::mapping::kMeshUpdateGraphicsInspectionBytes, 0xcc);
@@ -95,17 +114,26 @@ int main() {
                HandsValidationStatus::entryMismatch,
            "different source-matrix field should fail closed");
 
-    std::vector<std::uint8_t> subMeshCode(
-        soma::mapping::kSubMeshGetModelMatrixInspectionBytes, 0xcc);
-    Insert(subMeshCode, 0,
-           soma::mapping::SubMeshGetModelMatrixEntryPattern());
-    Expect(soma::mapping::ValidateSubMeshGetModelMatrix(subMeshCode) ==
-               HandsValidationStatus::valid,
-           "exact submesh model-matrix entry should validate");
-    subMeshCode[3] = 0x71;
-    Expect(soma::mapping::ValidateSubMeshGetModelMatrix(subMeshCode) ==
-               HandsValidationStatus::entryMismatch,
-           "different Entity3D base offset should fail closed");
+    for (std::size_t build = 0; build < soma::mapping::kCodeBuildCount;
+         ++build) {
+        const std::string label = " (build " + std::to_string(build) + ")";
+        std::vector<std::uint8_t> subMeshCode(
+            soma::mapping::kSubMeshGetModelMatrixInspectionBytes, 0xcc);
+        Insert(subMeshCode, 0,
+               soma::mapping::SubMeshGetModelMatrixEntryPatterns()[build]);
+        Expect(soma::mapping::ValidateSubMeshGetModelMatrix(subMeshCode) ==
+                   HandsValidationStatus::valid,
+               "exact submesh model-matrix entry should validate" + label);
+        auto otherTarget = subMeshCode;
+        otherTarget[6] = 0x00;
+        Expect(soma::mapping::ValidateSubMeshGetModelMatrix(otherTarget) ==
+                   HandsValidationStatus::entryMismatch,
+               "a thunk to another target should fail closed" + label);
+        subMeshCode[3] = 0x71;
+        Expect(soma::mapping::ValidateSubMeshGetModelMatrix(subMeshCode) ==
+                   HandsValidationStatus::entryMismatch,
+               "different Entity3D base offset should fail closed" + label);
+    }
 
     Expect(soma::mapping::IsHandsHudObjectName("HudObject"),
            "generic interaction HUD object should be recognized");
