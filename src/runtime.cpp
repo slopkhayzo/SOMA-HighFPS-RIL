@@ -8,6 +8,7 @@
 #include "mouse_look_preview.h"
 #include "pose_interpolation.h"
 #include "presentation_clock.h"
+#include "session.h"
 #include "world_mapping.h"
 #include "world_interpolation.h"
 
@@ -4648,6 +4649,7 @@ void UpdaterRunMessageDetour(void* const self, const int message,
         }
     }
 
+    if (message == 2) session::OnFrame();
     if (active && message == 2) {
         // cImGui queues its software cursor while OnDraw listeners run.
         // Update only presentation coordinates before that queue is built;
@@ -4661,6 +4663,18 @@ void UpdaterRunMessageDetour(void* const self, const int message,
     g_originalUpdaterRunMessage(self, message, timeStep);
     g_updaterMessageContext.store(previousMessage,
                                   std::memory_order_relaxed);
+    if (message == 5 && session::Enabled()) {
+        // The rendered main camera, while it is still current (as the
+        // camera snapshot requires).
+        const std::uintptr_t identity =
+            g_latestCameraIdentity.load(std::memory_order_acquire);
+        const bool current =
+            identity != 0 &&
+            g_draws.load(std::memory_order_acquire) <=
+                g_lastValidCameraDraw.load(std::memory_order_acquire) + 2;
+        session::OnTickEnd(current ? reinterpret_cast<const void*>(identity)
+                                   : nullptr);
+    }
     if (!active) return;
     switch (message) {
     case 0:
@@ -4990,6 +5004,7 @@ void ViewportRenderDetour(void* const scene, void* const viewport,
 }
 
 void SdlGlSwapWindowDetour(void* const window) {
+    session::BeforePresent();
     g_originalSdlGlSwapWindow(window);
     if (!g_telemetryActive.load(std::memory_order_relaxed)) return;
     NoteLookPresent();
@@ -5592,6 +5607,18 @@ bool Initialize(const target::RuntimeMappings& mappings,
                     L"MH_CreateHook(SDL_GetRelativeMouseState)", error)) {
         RollBackHooks();
         return false;
+    }
+
+    if (options.session.mode != session::Mode::off) {
+        std::wstring sessionError;
+        if (!options.telemetry) {
+            log::Write(log::Level::error,
+                       L"Session not installed: it needs a smoothing feature "
+                       L"(the fixed-update hooks).");
+        } else if (!session::Install(options.session, sessionError)) {
+            log::Write(log::Level::error,
+                       L"Session not installed: " + sessionError);
+        }
     }
 
     const MH_STATUS enableStatus = MH_EnableHook(MH_ALL_HOOKS);

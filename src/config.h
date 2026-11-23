@@ -1,5 +1,7 @@
 #pragma once
 
+#include "session.h"
+
 #include <string>
 
 namespace soma::config {
@@ -32,6 +34,8 @@ struct Settings {
     bool detailedReports = false;
     Features features{};
     unsigned int targetFps = 0;
+    // [Session]: automated record/playback (development INI only).
+    session::Options session{};
 };
 
 struct LoadResult {

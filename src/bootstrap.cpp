@@ -277,7 +277,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         loaded.settings.features.mouseOverlay ||
         loaded.settings.features.ragdollPoseInterpolation) {
         std::wstring hookError;
-        const runtime::Options options{
+        runtime::Options options{
             loaded.settings.features.renderUnlock,
             config::AnySmoothingFeatureEnabled(loaded.settings.features),
             loaded.settings.features.cameraInterpolation,
@@ -293,6 +293,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
             loaded.settings.reportIntervalSeconds,
             loaded.settings.detailedReports,
             loaded.settings.healthReports};
+        options.session = loaded.settings.session;
         if (!runtimeMappings.ok ||
             !runtime::Initialize(runtimeMappings.mappings, options, hookError)) {
             if (!hookError.empty()) {

@@ -42,6 +42,24 @@ bool ReadValue(const std::wstring& path, const wchar_t* section,
     return true;
 }
 
+// Paths and schedules: longer than the other values, case kept.
+bool ReadText(const std::wstring& path, const wchar_t* section, const wchar_t* key,
+              std::wstring& value) {
+    wchar_t buffer[1024]{};
+    const DWORD copied = GetPrivateProfileStringW(
+        section, key, kMissingValue, buffer, static_cast<DWORD>(std::size(buffer)),
+        path.c_str());
+    if (copied == 0 || std::wstring_view(buffer) == kMissingValue) {
+        return false;
+    }
+    std::wstring text(buffer, copied);
+    const auto isNotSpace = [](const wchar_t ch) { return std::iswspace(ch) == 0; };
+    const auto first = std::find_if(text.begin(), text.end(), isNotSpace);
+    const auto last = std::find_if(text.rbegin(), text.rend(), isNotSpace).base();
+    value = first >= last ? std::wstring{} : std::wstring(first, last);
+    return true;
+}
+
 bool ParseBool(const std::wstring& raw, bool& value) {
     const std::wstring normalized = TrimAndLower(raw);
     if (normalized == L"1" || normalized == L"true" || normalized == L"yes" ||
@@ -155,6 +173,48 @@ LoadResult Load(const std::wstring& path) {
                   result.error) ||
         !ReadBoundedUnsigned(path, L"Timing", L"TargetFPS", 0, 0, 1000,
                              settings.targetFps, result.error)) {
+        return result;
+    }
+
+    session::Options& sessionOptions = settings.session;
+    std::wstring mode;
+    if (ReadValue(path, L"Session", L"Mode", mode)) {
+        mode = TrimAndLower(mode);
+        if (mode == L"off" || mode.empty()) {
+            sessionOptions.mode = session::Mode::off;
+        } else if (mode == L"record") {
+            sessionOptions.mode = session::Mode::record;
+        } else if (mode == L"playback") {
+            sessionOptions.mode = session::Mode::playback;
+        } else {
+            result.error = L"Invalid value for [Session] Mode: " + mode;
+            return result;
+        }
+    }
+    (void)ReadText(path, L"Session", L"Base", sessionOptions.base);
+    (void)ReadText(path, L"Session", L"OutputTrack", sessionOptions.outputTrack);
+    (void)ReadText(path, L"Session", L"AutoInput", sessionOptions.autoInput);
+    (void)ReadText(path, L"Session", L"CaptureDir", sessionOptions.captureDir);
+    if (!ReadBoundedUnsigned(path, L"Session", L"StartDelaySeconds", 5, 0, 600,
+                             sessionOptions.startDelaySeconds, result.error) ||
+        !ReadBoundedUnsigned(path, L"Session", L"ExitDelaySeconds", 3, 0, 600,
+                             sessionOptions.exitDelaySeconds, result.error) ||
+        !ReadBoundedUnsigned(path, L"Session", L"StartTimeoutSeconds", 180, 10, 3600,
+                             sessionOptions.startTimeoutSeconds, result.error) ||
+        !ReadBoundedUnsigned(path, L"Session", L"RecordSeconds", 0, 0, 86400,
+                             sessionOptions.recordSeconds, result.error) ||
+        !ReadBoundedUnsigned(path, L"Session", L"CaptureSeconds", 0, 0, 3600,
+                             sessionOptions.captureSeconds, result.error) ||
+        !ReadBool(path, L"Session", L"RedirectSaves", true, sessionOptions.redirectSaves,
+                  result.error) ||
+        !ReadBool(path, L"Session", L"QuitAfterRecord", true, sessionOptions.quitAfterRecord,
+                  result.error) ||
+        !ReadBool(path, L"Session", L"StartInGame", false, sessionOptions.startInGame,
+                  result.error)) {
+        return result;
+    }
+    if (sessionOptions.mode != session::Mode::off && sessionOptions.base.empty()) {
+        result.error = L"[Session] Mode needs [Session] Base";
         return result;
     }
 

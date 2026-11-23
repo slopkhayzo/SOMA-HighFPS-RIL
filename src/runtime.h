@@ -1,5 +1,6 @@
 #pragma once
 
+#include "session.h"
 #include "target_mapping.h"
 
 #include <string>
@@ -25,6 +26,8 @@ struct Options {
     bool detailedReports = false;
     // false writes no periodic line at all; the shutdown report remains.
     bool healthReports = true;
+    // Automated record/playback sessions (development INI only).
+    session::Options session{};
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

@@ -47,6 +47,7 @@ add_library(soma_portable STATIC
     src/pose_interpolation.cpp
     src/presentation_clock.cpp
     src/scene_mapping.cpp
+    src/session_track.cpp
     src/signature_scan.cpp
     src/world_mapping.cpp
     src/world_interpolation.cpp
@@ -72,6 +73,7 @@ add_library(SomaFpsFix MODULE
     src/dllmain.cpp
     src/logger.cpp
     src/runtime.cpp
+    src/session.cpp
     src/target_mapping.cpp
 )
 target_include_directories(SomaFpsFix PRIVATE src)
@@ -168,6 +170,8 @@ if(BUILD_TESTING)
         tests/camera_interpolation_tests.cpp)
     target_link_libraries(camera_interpolation_tests PRIVATE soma_portable)
 
+    add_executable(session_track_tests tests/session_track_tests.cpp)
+    target_link_libraries(session_track_tests PRIVATE soma_portable)
     add_executable(frame_cadence_tests tests/frame_cadence_tests.cpp)
     target_link_libraries(frame_cadence_tests PRIVATE soma_portable)
 
@@ -210,6 +214,7 @@ if(BUILD_TESTING)
         tests/render_unlock_tests.cpp
         src/logger.cpp
         src/runtime.cpp
+        src/session.cpp
     )
     target_include_directories(render_unlock_tests PRIVATE src)
     target_compile_definitions(render_unlock_tests PRIVATE
@@ -230,6 +235,7 @@ if(BUILD_TESTING)
             presentation_clock_tests
             camera_interpolation_tests
             frame_cadence_tests
+            session_track_tests
             hands_mapping_tests
             mouse_look_preview_tests
             gui_mouse_mapping_tests
@@ -268,6 +274,7 @@ if(BUILD_TESTING)
     add_test(NAME world_interpolation COMMAND world_interpolation_tests)
     add_test(NAME render_unlock COMMAND render_unlock_tests)
     add_test(NAME config COMMAND config_tests)
+    add_test(NAME session_track COMMAND session_track_tests)
     add_test(
         NAME asi_bootstrap_rejects_incompatible_host
         COMMAND asi_bootstrap_host "$<TARGET_FILE:SomaFpsFix>"
