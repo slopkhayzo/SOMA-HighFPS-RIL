@@ -28,6 +28,7 @@ struct Options {
     bool healthReports = true;
     // Automated record/playback sessions (development INI only).
     session::Options session{};
+    std::wstring frameTraceFile;
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

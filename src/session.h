@@ -17,6 +17,7 @@
 // Development builds only; GOG Soma.exe only (every address is checked once).
 // Mapping: research/analysis/session/MAPPING.md.
 
+#include <cstdint>
 #include <string>
 
 namespace soma::session {
@@ -55,6 +56,8 @@ struct Options {
 // PostUpdate message; camera is the rendered main camera if it is still valid.
 void OnFrame() noexcept;
 void OnTickEnd(const void* camera) noexcept;
+// Ticks since recording/playback started, -1 outside a running session.
+[[nodiscard]] std::int32_t CurrentTick() noexcept;
 // The thread that presents, right before SDL_GL_SwapWindow.
 void BeforePresent() noexcept;
 

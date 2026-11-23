@@ -36,6 +36,8 @@ struct Settings {
     unsigned int targetFps = 0;
     // [Session]: automated record/playback (development INI only).
     session::Options session{};
+    // [Probe] FrameTraceFile: per-frame trace CSV written at exit (empty: off).
+    std::wstring frameTraceFile;
 };
 
 struct LoadResult {

@@ -294,6 +294,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
             loaded.settings.detailedReports,
             loaded.settings.healthReports};
         options.session = loaded.settings.session;
+        options.frameTraceFile = loaded.settings.frameTraceFile;
         if (!runtimeMappings.ok ||
             !runtime::Initialize(runtimeMappings.mappings, options, hookError)) {
             if (!hookError.empty()) {

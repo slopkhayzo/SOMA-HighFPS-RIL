@@ -7,6 +7,7 @@
 #include "logger.h"
 #include "mouse_look_preview.h"
 #include "pose_interpolation.h"
+#include "frame_trace.h"
 #include "presentation_clock.h"
 #include "session.h"
 #include "world_mapping.h"
@@ -4658,9 +4659,15 @@ void UpdaterRunMessageDetour(void* const self, const int message,
         AcquireLookPreview();
     }
 
+    if (active && message == 2) {
+        frame_trace::Shown(g_latestClockSample.olderSerial, g_latestClockSample.alpha,
+                           g_hasLatestClockSample);
+    }
     const int previousMessage =
         g_updaterMessageContext.exchange(message, std::memory_order_relaxed);
+    frame_trace::MessageBegin(message);
     g_originalUpdaterRunMessage(self, message, timeStep);
+    frame_trace::MessageEnd(message);
     g_updaterMessageContext.store(previousMessage,
                                   std::memory_order_relaxed);
     if (message == 5 && session::Enabled()) {
@@ -5005,7 +5012,9 @@ void ViewportRenderDetour(void* const scene, void* const viewport,
 
 void SdlGlSwapWindowDetour(void* const window) {
     session::BeforePresent();
+    frame_trace::SwapBegin();
     g_originalSdlGlSwapWindow(window);
+    frame_trace::SwapEnd(session::CurrentTick());
     if (!g_telemetryActive.load(std::memory_order_relaxed)) return;
     NoteLookPresent();
     g_presents.fetch_add(1, std::memory_order_relaxed);
@@ -5099,6 +5108,7 @@ void ReportHandsTelemetry() {
 
 void FinishTelemetry() {
     if (!g_telemetryEnabled) return;
+    frame_trace::Write();
     g_telemetryActive.store(false, std::memory_order_release);
     StopReportThread();
     EndHandsRender();
@@ -5609,6 +5619,9 @@ bool Initialize(const target::RuntimeMappings& mappings,
         return false;
     }
 
+    if (options.telemetry && !frame_trace::Install(options.frameTraceFile)) {
+        log::Write(log::Level::error, L"Frame trace: could not allocate its buffer.");
+    }
     if (options.session.mode != session::Mode::off) {
         std::wstring sessionError;
         if (!options.telemetry) {

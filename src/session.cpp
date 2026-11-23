@@ -290,11 +290,16 @@ std::wstring Rva(std::uintptr_t address) {
     return text.str();
 }
 
-// At most every five seconds: why the session is not moving on.
+// Why the session is not moving on: logged when the reason changes, and at
+// most once a minute while it stays (each log line is flushed to disk on the
+// game's main thread).
+std::wstring g_lastDiagnosticText;
 void Diagnose(const std::wstring& message) {
     const double now = Now();
-    if (now - g_lastDiagnostic < 5.0) return;
+    if (message == g_lastDiagnosticText && now - g_lastDiagnostic < 60.0) return;
+    if (message != g_lastDiagnosticText && now - g_lastDiagnostic < 1.0) return;
     g_lastDiagnostic = now;
+    g_lastDiagnosticText = message;
     log::Write(log::Level::info, L"Session: waiting: " + message);
 }
 
@@ -823,6 +828,10 @@ bool Install(const Options& options, std::wstring& error) {
 }
 
 bool Enabled() noexcept { return g_enabled; }
+
+std::int32_t CurrentTick() noexcept {
+    return g_enabled && g_state == State::running ? g_tick : -1;
+}
 
 void OnFrame() noexcept {
     if (!g_enabled || g_state == State::done) return;
