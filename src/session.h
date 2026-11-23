@@ -42,6 +42,9 @@ struct Options {
     // Record: wait in the running game for F11 instead of loading <base>.sav;
     // F11 saves the game to <base>.sav, reloads it and records from there.
     bool startInGame = false;
+    // [Probe] CensusDir: where the census is written when the session ends
+    // (counted from the recorder's first tick).
+    std::wstring censusDir;
     // Diagnostics: a BMP of the frame every CaptureSeconds (0: off), any state.
     std::wstring captureDir;
     unsigned int captureSeconds = 0;

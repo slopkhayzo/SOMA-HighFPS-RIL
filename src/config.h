@@ -38,6 +38,10 @@ struct Settings {
     session::Options session{};
     // [Probe] FrameTraceFile: per-frame trace CSV written at exit (empty: off).
     std::wstring frameTraceFile;
+    // [Probe] Census: every RTTI vtable slot and GL entry point counted by
+    // frame phase and thread (heavy; development only).
+    bool census = false;
+    std::wstring censusExclude = L"std::,Concurrency::";
 };
 
 struct LoadResult {

@@ -29,6 +29,8 @@ struct Options {
     // Automated record/playback sessions (development INI only).
     session::Options session{};
     std::wstring frameTraceFile;
+    bool census = false;
+    std::wstring censusExclude;
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

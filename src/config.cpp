@@ -196,6 +196,11 @@ LoadResult Load(const std::wstring& path) {
     (void)ReadText(path, L"Session", L"AutoInput", sessionOptions.autoInput);
     (void)ReadText(path, L"Session", L"CaptureDir", sessionOptions.captureDir);
     (void)ReadText(path, L"Probe", L"FrameTraceFile", settings.frameTraceFile);
+    (void)ReadText(path, L"Probe", L"CensusExclude", settings.censusExclude);
+    (void)ReadText(path, L"Probe", L"CensusDir", settings.session.censusDir);
+    if (!ReadBool(path, L"Probe", L"Census", false, settings.census, result.error)) {
+        return result;
+    }
     if (!ReadBoundedUnsigned(path, L"Session", L"StartDelaySeconds", 5, 0, 600,
                              sessionOptions.startDelaySeconds, result.error) ||
         !ReadBoundedUnsigned(path, L"Session", L"ExitDelaySeconds", 3, 0, 600,

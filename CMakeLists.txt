@@ -72,7 +72,11 @@ add_library(SomaFpsFix MODULE
     src/config.cpp
     src/dllmain.cpp
     src/logger.cpp
+    src/census.cpp
+    src/census_thunks.cpp
     src/frame_trace.cpp
+    src/pe_image.cpp
+    src/rtti.cpp
     src/runtime.cpp
     src/session.cpp
     src/target_mapping.cpp
@@ -214,7 +218,11 @@ if(BUILD_TESTING)
     add_executable(render_unlock_tests
         tests/render_unlock_tests.cpp
         src/logger.cpp
+        src/census.cpp
+        src/census_thunks.cpp
         src/frame_trace.cpp
+        src/pe_image.cpp
+        src/rtti.cpp
         src/runtime.cpp
         src/session.cpp
     )

@@ -7,7 +7,10 @@
 #include "logger.h"
 #include "mouse_look_preview.h"
 #include "pose_interpolation.h"
+#include "census.h"
 #include "frame_trace.h"
+#include "pe_image.h"
+#include "phases.h"
 #include "presentation_clock.h"
 #include "session.h"
 #include "world_mapping.h"
@@ -4619,6 +4622,18 @@ void StopReportThread() noexcept {
     g_reportStopEvent = nullptr;
 }
 
+// The census's frame phase for an updater message.
+std::uint8_t MessagePhase(const int message) noexcept {
+    switch (message) {
+    case 2: return kPhaseDraw;
+    case 6:
+    case 7: return kPhaseVariable;
+    case 0:
+    case 3: return kPhasePresent;
+    default: return kPhaseTick;
+    }
+}
+
 void UpdaterRunMessageDetour(void* const self, const int message,
                              const float timeStep) {
     const bool active =
@@ -4666,7 +4681,13 @@ void UpdaterRunMessageDetour(void* const self, const int message,
     const int previousMessage =
         g_updaterMessageContext.exchange(message, std::memory_order_relaxed);
     frame_trace::MessageBegin(message);
+    volatile std::uint8_t* const phase = census::PhaseSink();
+    const std::uint8_t outerPhase = *phase;
+    *phase = MessagePhase(message);
     g_originalUpdaterRunMessage(self, message, timeStep);
+    // After OnDraw comes cScene::Render (and in it PostRender and the flush):
+    // render until the swap.
+    *phase = message == 2 ? kPhaseRender : outerPhase;
     frame_trace::MessageEnd(message);
     g_updaterMessageContext.store(previousMessage,
                                   std::memory_order_relaxed);
@@ -5013,7 +5034,9 @@ void ViewportRenderDetour(void* const scene, void* const viewport,
 void SdlGlSwapWindowDetour(void* const window) {
     session::BeforePresent();
     frame_trace::SwapBegin();
+    *census::PhaseSink() = kPhasePresent;
     g_originalSdlGlSwapWindow(window);
+    *census::PhaseSink() = kPhaseEngine;
     frame_trace::SwapEnd(session::CurrentTick());
     if (!g_telemetryActive.load(std::memory_order_relaxed)) return;
     NoteLookPresent();
@@ -5126,6 +5149,8 @@ void FinishTelemetry() {
 }
 
 void EngineRunDetour(void* const self) {
+    *census::MainThreadSink() = GetCurrentThreadId();
+    *census::PhaseSink() = kPhaseEngine;
     if (g_telemetryEnabled) {
         ResetTelemetry();
         g_lookPreviewThread = GetCurrentThreadId();
@@ -5619,6 +5644,24 @@ bool Initialize(const target::RuntimeMappings& mappings,
         return false;
     }
 
+    if (options.census) {
+        pe::Image image{};
+        std::wstring censusError;
+        census::Options censusOptions{};
+        censusOptions.exclude = options.censusExclude;
+        if (!pe::Load(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)), image) ||
+            !census::Install(image, censusOptions, censusError)) {
+            log::Write(log::Level::error, L"Census not installed: " + censusError);
+        } else {
+            census::SetImageBase(image.base);
+            const census::Stats stats = census::ReadStats();
+            log::Write(log::Level::info,
+                       L"Census installed: " + std::to_wstring(stats.vcallSlots) +
+                           L" vtable slots, " + std::to_wstring(stats.glSlots) +
+                           L" GL imports, " + std::to_wstring(stats.glewVariables) +
+                           L" GLEW variables.");
+        }
+    }
     if (options.telemetry && !frame_trace::Install(options.frameTraceFile)) {
         log::Write(log::Level::error, L"Frame trace: could not allocate its buffer.");
     }

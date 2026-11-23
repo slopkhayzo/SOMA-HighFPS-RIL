@@ -1,5 +1,6 @@
 #include "session.h"
 
+#include "census.h"
 #include "logger.h"
 #include "session_track.h"
 
@@ -571,6 +572,7 @@ void Finish(const Objects& objects, const std::wstring& result) {
             reinterpret_cast<void*>(objects.input));
     }
     WriteOutputs();
+    if (!g_options.censusDir.empty()) census::WriteReport(g_options.censusDir);
     g_finishAt = Now() + g_options.exitDelaySeconds;
     SetState(State::finishing);
 }
@@ -1081,6 +1083,7 @@ void OnTickEnd(const void* camera) noexcept {
         // current alpha (+0x188) can hold garbage (seen: 4.6e28), so a timed
         // fade never clears. FadeIn(0) sets the alpha to 0 at once.
         if (effect != 0) g_fadeIn(reinterpret_cast<void*>(effect), 0.0F);
+        census::Mark();
         g_runningSince = Now();
         g_lastProgress = g_runningSince;
         g_lastRemaining = Field<std::size_t>(objects.input, kInputRemaining);
