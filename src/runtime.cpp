@@ -5644,6 +5644,22 @@ bool Initialize(const target::RuntimeMappings& mappings,
         return false;
     }
 
+    if (options.telemetry && !frame_trace::Install(options.frameTraceFile)) {
+        log::Write(log::Level::error, L"Frame trace: could not allocate its buffer.");
+    }
+    if (options.session.mode != session::Mode::off) {
+        std::wstring sessionError;
+        if (!options.telemetry) {
+            log::Write(log::Level::error,
+                       L"Session not installed: it needs a smoothing feature "
+                       L"(the fixed-update hooks).");
+        } else if (!session::Install(options.session, sessionError)) {
+            log::Write(log::Level::error,
+                       L"Session not installed: " + sessionError);
+        }
+    }
+
+    // After the session: it checks vtable slots that the census redirects.
     if (options.census) {
         pe::Image image{};
         std::wstring censusError;
@@ -5662,21 +5678,6 @@ bool Initialize(const target::RuntimeMappings& mappings,
                            L" GLEW variables.");
         }
     }
-    if (options.telemetry && !frame_trace::Install(options.frameTraceFile)) {
-        log::Write(log::Level::error, L"Frame trace: could not allocate its buffer.");
-    }
-    if (options.session.mode != session::Mode::off) {
-        std::wstring sessionError;
-        if (!options.telemetry) {
-            log::Write(log::Level::error,
-                       L"Session not installed: it needs a smoothing feature "
-                       L"(the fixed-update hooks).");
-        } else if (!session::Install(options.session, sessionError)) {
-            log::Write(log::Level::error,
-                       L"Session not installed: " + sessionError);
-        }
-    }
-
     const MH_STATUS enableStatus = MH_EnableHook(MH_ALL_HOOKS);
     if (enableStatus != MH_OK) {
         error = HookError(L"MH_EnableHook", enableStatus);
