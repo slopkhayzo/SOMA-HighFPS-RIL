@@ -34,6 +34,7 @@ struct Options {
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;
     unsigned int renderThreadRenderSpin = 50;
+    bool renderThreadJobs = true;
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

@@ -12,6 +12,7 @@
 #include "pe_image.h"
 #include "phases.h"
 #include "presentation_clock.h"
+#include "render_jobs.h"
 #include "render_thread.h"
 #include "session.h"
 #include "world_mapping.h"
@@ -5138,6 +5139,13 @@ void ReportHandsTelemetry() {
 void FinishTelemetry() {
     // The context comes back to the main thread for the engine's shutdown.
     renderthread::Stop();
+    if (const renderjobs::Stats jobs = renderjobs::Read(); jobs.created) {
+        log::Write(log::Level::info,
+                   L"Render jobs: " + std::to_wstring(jobs.workers) + L" workers, " +
+                       std::to_wstring(jobs.added) + L" jobs, " + std::to_wstring(jobs.kicks) +
+                       L" kicks, " + std::to_wstring(jobs.waits) + L" waits (" +
+                       std::to_wstring(static_cast<int>(jobs.waitMs)) + L" ms)");
+    }
     if (!g_telemetryEnabled) return;
     frame_trace::Write();
     g_telemetryActive.store(false, std::memory_order_release);
@@ -5158,6 +5166,7 @@ void FinishTelemetry() {
 
 void EngineRunDetour(void* const self) {
     renderthread::SetMainThread();
+    renderjobs::SetEngine(self);
     *census::MainThreadSink() = GetCurrentThreadId();
     *census::PhaseSink() = kPhaseEngine;
     if (g_telemetryEnabled) {
@@ -5679,6 +5688,10 @@ bool Initialize(const target::RuntimeMappings& mappings,
                        L"(the updater hook).");
         } else if (!renderthread::Install(mappings.sceneRender, renderOptions, renderError)) {
             log::Write(log::Level::error, L"Render thread not installed: " + renderError);
+        } else if (options.renderThreadJobs && !renderjobs::Install(renderError)) {
+            log::Write(log::Level::error,
+                       L"Render jobs not installed (the render thread shares the engine's "
+                       L"queue): " + renderError);
         }
     }
     // After the session: it checks vtable slots that the census redirects.

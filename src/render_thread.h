@@ -56,6 +56,8 @@ struct Stats {
 [[nodiscard]] bool Install(std::uintptr_t sceneRender, const Options& options,
                            std::wstring& error);
 [[nodiscard]] bool Installed() noexcept;
+// The render thread's id (0 before Install).
+[[nodiscard]] std::uint32_t ThreadId() noexcept;
 // Main thread, at cEngine::Run entry.
 void SetMainThread() noexcept;
 // Main thread, after each fixed tick (uploads may follow).

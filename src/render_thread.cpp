@@ -618,6 +618,8 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
 
 bool Installed() noexcept { return g_installed; }
 
+std::uint32_t ThreadId() noexcept { return g_renderThread; }
+
 void SetMainThread() noexcept {
     if (!g_installed) return;
     g_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);

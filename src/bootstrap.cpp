@@ -300,6 +300,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         options.renderThread = loaded.settings.renderThread;
         options.renderThreadMainSpin = loaded.settings.renderThreadMainSpin;
         options.renderThreadRenderSpin = loaded.settings.renderThreadRenderSpin;
+        options.renderThreadJobs = loaded.settings.renderThreadJobs;
         if (!runtimeMappings.ok ||
             !runtime::Initialize(runtimeMappings.mappings, options, hookError)) {
             if (!hookError.empty()) {

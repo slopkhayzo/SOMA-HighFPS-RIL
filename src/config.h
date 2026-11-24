@@ -46,6 +46,7 @@ struct Settings {
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;   // microseconds
     unsigned int renderThreadRenderSpin = 50;
+    bool renderThreadJobs = true; // its own job queue (Phase 4)
 };
 
 struct LoadResult {
