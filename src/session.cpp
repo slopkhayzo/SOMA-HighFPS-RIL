@@ -5,6 +5,7 @@
 #include "session_track.h"
 
 #include <Windows.h>
+#include <TlHelp32.h>
 #include <MinHook.h>
 
 #include <array>
@@ -620,6 +621,103 @@ void WriteBmp(const std::wstring& path, int width, int height, const std::uint8_
     file.write(reinterpret_cast<const char*>(bgra), imageSize);
 }
 
+// ---- watchdog: a running session whose game stops ticking ---------------
+// Logs every thread's stack (module+offset, unwound with the modules' own
+// unwind data), the engine's main thread first, then ends the game so the
+// queue job finishes.
+constexpr double kHangSeconds = 20.0;
+std::atomic<std::int32_t> g_watchTick{-1};
+std::atomic<DWORD> g_mainThread{0};
+HANDLE g_watchdog = nullptr;
+
+std::wstring Frame(DWORD64 address) {
+    HMODULE module = nullptr;
+    wchar_t path[MAX_PATH]{};
+    std::wostringstream text;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(address), &module) &&
+        GetModuleFileNameW(module, path, MAX_PATH) != 0) {
+        const wchar_t* name = wcsrchr(path, L'\\');
+        text << (name != nullptr ? name + 1 : path) << L"+0x" << std::hex << std::uppercase
+             << (address - reinterpret_cast<DWORD64>(module));
+    } else {
+        text << L"0x" << std::hex << std::uppercase << address;
+    }
+    return text.str();
+}
+
+void LogStack(DWORD threadId, const wchar_t* label) {
+    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                   THREAD_QUERY_INFORMATION, FALSE, threadId);
+    if (thread == nullptr) return;
+    std::wostringstream line;
+    line << L"Watchdog: " << label << L" thread " << threadId << L":";
+    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(thread, &context)) {
+            for (int depth = 0; depth < 40 && context.Rip != 0; ++depth) {
+                line << L" " << Frame(context.Rip);
+                DWORD64 imageBase = 0;
+                PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+                if (function == nullptr) {
+                    DWORD64 next = 0;
+                    if (!SafeCopy(&next, reinterpret_cast<const void*>(context.Rsp), sizeof(next))) break;
+                    context.Rip = next;
+                    context.Rsp += 8;
+                } else {
+                    PVOID handlerData = nullptr;
+                    DWORD64 establisher = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context,
+                                     &handlerData, &establisher, nullptr);
+                }
+            }
+        }
+        ResumeThread(thread);
+    }
+    CloseHandle(thread);
+    log::Write(log::Level::error, line.str());
+}
+
+DWORD WINAPI WatchdogMain(void*) {
+    std::int32_t lastTick = -2;
+    double lastChange = 0.0;
+    for (;;) {
+        Sleep(1000);
+        if (g_state == State::done || g_state == State::failed) return 0;
+        const double now = Now();
+        const std::int32_t tick = g_watchTick.load(std::memory_order_relaxed);
+        if (g_state != State::running || tick != lastTick) {
+            lastTick = tick;
+            lastChange = now;
+            continue;
+        }
+        if (now - lastChange < kHangSeconds) continue;
+        log::Write(log::Level::error, L"Watchdog: the session has not ticked for " +
+                                          std::to_wstring(static_cast<int>(kHangSeconds)) +
+                                          L" s (tick " + std::to_wstring(tick) +
+                                          L"); thread stacks follow, then the game is ended.");
+        const DWORD main = g_mainThread.load(std::memory_order_relaxed);
+        if (main != 0) LogStack(main, L"main");
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 entry{};
+            entry.dwSize = sizeof(entry);
+            for (BOOL more = Thread32First(snapshot, &entry); more;
+                 more = Thread32Next(snapshot, &entry)) {
+                if (entry.th32OwnerProcessID == GetCurrentProcessId() &&
+                    entry.th32ThreadID != GetCurrentThreadId() && entry.th32ThreadID != main) {
+                    LogStack(entry.th32ThreadID, L"other");
+                }
+            }
+            CloseHandle(snapshot);
+        }
+        TerminateProcess(GetCurrentProcess(), 3);
+        return 0;
+    }
+}
+
 } // namespace
 
 void BeforePresent() noexcept {
@@ -840,6 +938,8 @@ void OnFrame() noexcept {
     static bool announced = false;
     if (!announced) {
         announced = true;
+        g_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        g_watchdog = CreateThread(nullptr, 0, &WatchdogMain, nullptr, 0, nullptr);
         log::Write(log::Level::info, L"Session: first OnDraw message.");
     }
     Objects objects{};
@@ -1115,6 +1215,7 @@ void OnTickEnd(const void* camera) noexcept {
         ++g_cameraMisses;
     }
     if (g_track.size() < g_track.capacity()) g_track.push_back(sample);
+    g_watchTick.store(g_tick, std::memory_order_relaxed);
     if (g_options.mode == Mode::playback) g_comparison.Add(sample);
     ++g_tick;
 }
