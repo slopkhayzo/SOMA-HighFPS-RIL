@@ -21,11 +21,15 @@ namespace {
 constexpr const char* kGraphicsClass = "hpl::cLowLevelGraphicsSDL";
 constexpr std::uint32_t kPresentSlot = 0x1B0 / 8; // SDL_GL_SwapWindow wrapper
 constexpr std::uint32_t kFlushSlot = 0x1B8 / 8;   // after PostRender, before the present
-// Slots the simulation side calls on the main thread during play (census,
-// route1): 10 and 39 in VariableUpdate (texture/program factories, which run
-// on the upload context), 17 in the tick and OnDraw, 22 and 25 once per pass
-// from cEngine::Run (no GL calls there in the census).
-constexpr std::uint32_t kSimulationSlots[] = {10, 17, 22, 25, 39};
+// Slots the main thread may call during play without the game's context:
+// 10, 17, 22, 25 (census: VariableUpdate, tick, OnDraw, once per pass from
+// cEngine::Run; no GL there), 18 (returns this+0x10), and the factories whose
+// GL objects are shared with the upload context's share group: 38 font data,
+// 39 GLSL program, 40 GLSL shader, 41 shader parser (no GL), 42 texture, 43
+// vertex buffer, 46 buffer object. Guarded (context back to the main thread):
+// 44 framebuffer and 47 occlusion query (objects GL does not share between
+// contexts) and 45 depth-stencil renderbuffer (used with framebuffers).
+constexpr std::uint32_t kSimulationSlots[] = {10, 17, 18, 22, 25, 38, 39, 40, 41, 42, 43, 46};
 constexpr std::uint32_t kCleanFrames = 60;
 constexpr std::uint64_t kLoggedMoves = 20;
 constexpr int kSdlShareWithCurrentContext = 22; // SDL_GL_SHARE_WITH_CURRENT_CONTEXT
