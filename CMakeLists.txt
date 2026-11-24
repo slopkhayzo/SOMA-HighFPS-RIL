@@ -75,7 +75,9 @@ add_library(SomaFpsFix MODULE
     src/census.cpp
     src/census_thunks.cpp
     src/frame_trace.cpp
+    src/guard_thunks.cpp
     src/pe_image.cpp
+    src/render_thread.cpp
     src/rtti.cpp
     src/runtime.cpp
     src/session.cpp
@@ -221,7 +223,9 @@ if(BUILD_TESTING)
         src/census.cpp
         src/census_thunks.cpp
         src/frame_trace.cpp
+        src/guard_thunks.cpp
         src/pe_image.cpp
+        src/render_thread.cpp
         src/rtti.cpp
         src/runtime.cpp
         src/session.cpp

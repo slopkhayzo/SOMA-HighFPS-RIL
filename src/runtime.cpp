@@ -12,6 +12,7 @@
 #include "pe_image.h"
 #include "phases.h"
 #include "presentation_clock.h"
+#include "render_thread.h"
 #include "session.h"
 #include "world_mapping.h"
 #include "world_interpolation.h"
@@ -4684,7 +4685,12 @@ void UpdaterRunMessageDetour(void* const self, const int message,
     volatile std::uint8_t* const phase = census::PhaseSink();
     const std::uint8_t outerPhase = *phase;
     *phase = MessagePhase(message);
-    g_originalUpdaterRunMessage(self, message, timeStep);
+    if (message == 3) {
+        renderthread::PostRender(g_originalUpdaterRunMessage, self, message, timeStep);
+    } else {
+        g_originalUpdaterRunMessage(self, message, timeStep);
+    }
+    if (message == 5) renderthread::OnTick();
     // After OnDraw comes cScene::Render (and in it PostRender and the flush):
     // render until the swap.
     *phase = message == 2 ? kPhaseRender : outerPhase;
@@ -5130,6 +5136,8 @@ void ReportHandsTelemetry() {
 }
 
 void FinishTelemetry() {
+    // The context comes back to the main thread for the engine's shutdown.
+    renderthread::Stop();
     if (!g_telemetryEnabled) return;
     frame_trace::Write();
     g_telemetryActive.store(false, std::memory_order_release);
@@ -5149,6 +5157,7 @@ void FinishTelemetry() {
 }
 
 void EngineRunDetour(void* const self) {
+    renderthread::SetMainThread();
     *census::MainThreadSink() = GetCurrentThreadId();
     *census::PhaseSink() = kPhaseEngine;
     if (g_telemetryEnabled) {
@@ -5659,6 +5668,19 @@ bool Initialize(const target::RuntimeMappings& mappings,
         }
     }
 
+    if (options.renderThread) {
+        std::wstring renderError;
+        renderthread::Options renderOptions{};
+        renderOptions.mainSpinMicroseconds = options.renderThreadMainSpin;
+        renderOptions.renderSpinMicroseconds = options.renderThreadRenderSpin;
+        if (!options.telemetry) {
+            log::Write(log::Level::error,
+                       L"Render thread not installed: it needs a smoothing feature "
+                       L"(the updater hook).");
+        } else if (!renderthread::Install(mappings.sceneRender, renderOptions, renderError)) {
+            log::Write(log::Level::error, L"Render thread not installed: " + renderError);
+        }
+    }
     // After the session: it checks vtable slots that the census redirects.
     if (options.census) {
         pe::Image image{};

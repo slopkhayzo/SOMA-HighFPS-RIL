@@ -297,6 +297,9 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         options.frameTraceFile = loaded.settings.frameTraceFile;
         options.census = loaded.settings.census;
         options.censusExclude = loaded.settings.censusExclude;
+        options.renderThread = loaded.settings.renderThread;
+        options.renderThreadMainSpin = loaded.settings.renderThreadMainSpin;
+        options.renderThreadRenderSpin = loaded.settings.renderThreadRenderSpin;
         if (!runtimeMappings.ok ||
             !runtime::Initialize(runtimeMappings.mappings, options, hookError)) {
             if (!hookError.empty()) {

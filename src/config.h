@@ -42,6 +42,10 @@ struct Settings {
     // frame phase and thread (heavy; development only).
     bool census = false;
     std::wstring censusExclude = L"std::,Concurrency::";
+    // [RenderThread]: the renderer on a thread of its own (development).
+    bool renderThread = false;
+    unsigned int renderThreadMainSpin = 50;   // microseconds
+    unsigned int renderThreadRenderSpin = 50;
 };
 
 struct LoadResult {

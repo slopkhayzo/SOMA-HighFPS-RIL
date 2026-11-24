@@ -31,6 +31,9 @@ struct Options {
     std::wstring frameTraceFile;
     bool census = false;
     std::wstring censusExclude;
+    bool renderThread = false;
+    unsigned int renderThreadMainSpin = 50;
+    unsigned int renderThreadRenderSpin = 50;
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

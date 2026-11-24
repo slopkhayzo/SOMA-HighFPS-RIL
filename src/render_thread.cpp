@@ -1,0 +1,692 @@
+#include "render_thread.h"
+
+#include "guard_thunks.h"
+#include "logger.h"
+#include "pe_image.h"
+#include "rtti.h"
+
+#include <Windows.h>
+#include <MinHook.h>
+#include <intrin.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace soma::renderthread {
+namespace {
+
+constexpr const char* kGraphicsClass = "hpl::cLowLevelGraphicsSDL";
+constexpr std::uint32_t kPresentSlot = 0x1B0 / 8; // SDL_GL_SwapWindow wrapper
+constexpr std::uint32_t kFlushSlot = 0x1B8 / 8;   // after PostRender, before the present
+// Slots the simulation side calls on the main thread during play (census,
+// route1): 10 and 39 in VariableUpdate (texture/program factories, which run
+// on the upload context), 17 in the tick and OnDraw, 22 and 25 once per pass
+// from cEngine::Run (no GL calls there in the census).
+constexpr std::uint32_t kSimulationSlots[] = {10, 17, 22, 25, 39};
+constexpr std::uint32_t kCleanFrames = 60;
+constexpr std::uint64_t kLoggedMoves = 20;
+constexpr int kSdlShareWithCurrentContext = 22; // SDL_GL_SHARE_WITH_CURRENT_CONTEXT
+constexpr unsigned kGlRenderer = 0x1F01;
+constexpr unsigned kGlVersion = 0x1F02;
+constexpr unsigned kGlSyncGpuCommandsComplete = 0x9117;
+constexpr std::uint64_t kGlTimeoutIgnored = ~0ull;
+
+using SceneRenderFn = void (*)(void* scene, float frameTime, std::uint64_t flags);
+using MethodFn = void (*)(void* object);
+
+struct Sdl {
+    int (*makeCurrent)(void* window, void* context) = nullptr;
+    void* (*currentWindow)() = nullptr;
+    void* (*currentContext)() = nullptr;
+    void* (*createContext)(void* window) = nullptr;
+    int (*setAttribute)(int attribute, int value) = nullptr;
+    int (*getAttribute)(int attribute, int* value) = nullptr;
+    const char* (*getError)() = nullptr;
+};
+
+struct Gl {
+    const unsigned char*(WINAPI* getString)(unsigned name) = nullptr;
+    void(WINAPI* flush)() = nullptr;
+    void(WINAPI* finish)() = nullptr;
+    void*(WINAPI* fenceSync)(unsigned condition, unsigned flags) = nullptr;
+    void(WINAPI* waitSync)(void* sync, unsigned flags, std::uint64_t timeout) = nullptr;
+    void(WINAPI* deleteSync)(void* sync) = nullptr;
+};
+
+Sdl g_sdl;
+Gl g_gl;
+SceneRenderFn g_sceneRender = nullptr;
+MethodFn g_present = nullptr;
+MethodFn g_flush = nullptr;
+guards::Block g_guards;
+bool g_installed = false;
+std::uintptr_t g_imageBase = 0;
+std::atomic<DWORD> g_mainThread{0};
+DWORD g_renderThread = 0;
+double g_ticksPerMs = 0.0;
+std::uint64_t g_mainSpinTicks = 0;
+std::uint64_t g_renderSpinTicks = 0;
+
+// Main thread only.
+std::atomic<Mode> g_mode{Mode::idle};
+void* g_window = nullptr;
+void* g_gameContext = nullptr;
+void* g_uploadContext = nullptr;
+bool g_dirty = true;
+std::uint32_t g_cleanFrames = 0;
+bool g_inHandoff = false;
+bool g_reportedNestedGuard = false;
+bool g_ticked = false;
+
+// Requests run on the render thread in posting order; a handoff waits for it.
+using Work = void (*)(void* argument);
+constexpr std::uint64_t kRequestRing = 8;
+struct Request {
+    Work work = nullptr;
+    void* argument = nullptr;
+};
+Request g_requests[kRequestRing];
+alignas(64) std::atomic<std::uint64_t> g_posted{0};
+alignas(64) std::atomic<std::uint64_t> g_completed{0};
+alignas(64) std::atomic<bool> g_renderSleeping{false};
+alignas(64) std::atomic<bool> g_mainSleeping{false};
+HANDLE g_wakeRender = nullptr;
+HANDLE g_wakeMain = nullptr;
+
+std::atomic<std::uint64_t> g_frames{0};
+std::atomic<std::uint64_t> g_serialFrames{0};
+std::atomic<std::uint64_t> g_calls{0};
+std::atomic<std::uint64_t> g_toRender{0};
+std::atomic<std::uint64_t> g_toMain{0};
+std::atomic<std::uint64_t> g_guarded{0};
+std::atomic<std::uint64_t> g_fences{0};
+std::atomic<std::uint64_t> g_waitTicks{0};
+std::atomic<std::uint64_t> g_renderTicks{0};
+std::atomic<std::uint64_t> g_switchTicks{0};
+
+std::uint64_t Now() noexcept {
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    return static_cast<std::uint64_t>(counter.QuadPart);
+}
+
+void Add(std::atomic<std::uint64_t>& counter, std::uint64_t value) noexcept {
+    counter.store(counter.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
+}
+
+std::wstring Widen(const char* text) {
+    std::wstring wide;
+    for (const char* c = text; c != nullptr && *c != '\0'; ++c) {
+        wide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*c)));
+    }
+    return wide;
+}
+
+std::wstring GlString(unsigned name) {
+    return Widen(reinterpret_cast<const char*>(g_gl.getString(name)));
+}
+
+// --- handing calls to the render thread -----------------------------------
+
+DWORD WINAPI RenderThread(void*) {
+    SetThreadDescription(GetCurrentThread(), L"SOMA.FPSFix render");
+    std::uint64_t handled = 0;
+    for (;;) {
+        const std::uint64_t spinEnd = Now() + g_renderSpinTicks;
+        while (g_posted.load(std::memory_order_acquire) == handled) {
+            if (Now() < spinEnd) {
+                _mm_pause();
+                continue;
+            }
+            g_renderSleeping.store(true, std::memory_order_seq_cst);
+            if (g_posted.load(std::memory_order_seq_cst) == handled) {
+                WaitForSingleObject(g_wakeRender, INFINITE);
+            }
+            g_renderSleeping.store(false, std::memory_order_relaxed);
+        }
+        ++handled;
+        const Request& request = g_requests[handled % kRequestRing];
+        request.work(request.argument);
+        g_completed.store(handled, std::memory_order_seq_cst);
+        if (g_mainSleeping.exchange(false, std::memory_order_seq_cst)) {
+            SetEvent(g_wakeMain);
+        }
+    }
+}
+
+// Main thread: waits until the render thread has run `ticket`. After the
+// spin it sleeps but keeps dispatching messages sent to its windows (a
+// SendMessage from the render thread or the driver would otherwise deadlock).
+void WaitFor(std::uint64_t ticket) {
+    const std::uint64_t spinEnd = Now() + g_mainSpinTicks;
+    while (g_completed.load(std::memory_order_acquire) < ticket) {
+        if (Now() < spinEnd) {
+            _mm_pause();
+            continue;
+        }
+        g_mainSleeping.store(true, std::memory_order_seq_cst);
+        if (g_completed.load(std::memory_order_seq_cst) < ticket &&
+            MsgWaitForMultipleObjectsEx(1, &g_wakeMain, INFINITE, QS_SENDMESSAGE, 0) !=
+                WAIT_OBJECT_0) {
+            MSG message;
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        g_mainSleeping.store(false, std::memory_order_relaxed);
+    }
+}
+
+std::uint64_t Post(Work work, void* argument) {
+    const std::uint64_t ticket = g_posted.load(std::memory_order_relaxed) + 1;
+    if (ticket > kRequestRing) WaitFor(ticket - kRequestRing);
+    Request& request = g_requests[ticket % kRequestRing];
+    request.work = work;
+    request.argument = argument;
+    g_posted.store(ticket, std::memory_order_seq_cst);
+    if (g_renderSleeping.exchange(false, std::memory_order_seq_cst)) SetEvent(g_wakeRender);
+    return ticket;
+}
+
+void Handoff(Work work, void* argument) {
+    const std::uint64_t begin = Now();
+    g_inHandoff = true;
+    WaitFor(Post(work, argument));
+    g_inHandoff = false;
+    Add(g_calls, 1);
+    Add(g_waitTicks, Now() - begin);
+}
+
+struct SceneCall {
+    void* scene;
+    float frameTime;
+    std::uint64_t flags;
+    void* fence;
+};
+
+void RunScene(void* argument) {
+    const auto& call = *static_cast<const SceneCall*>(argument);
+    if (call.fence != nullptr) {
+        g_gl.waitSync(call.fence, 0, kGlTimeoutIgnored);
+        g_gl.deleteSync(call.fence);
+    }
+    const std::uint64_t begin = Now();
+    g_sceneRender(call.scene, call.frameTime, call.flags);
+    Add(g_renderTicks, Now() - begin);
+}
+
+struct DispatchCall {
+    DispatchFn original;
+    void* updater;
+    int message;
+    float step;
+};
+
+void RunDispatch(void* argument) {
+    const auto& call = *static_cast<const DispatchCall*>(argument);
+    call.original(call.updater, call.message, call.step);
+}
+
+struct MethodCall {
+    MethodFn method;
+    void* object;
+};
+
+void RunMethod(void* argument) {
+    const auto& call = *static_cast<const MethodCall*>(argument);
+    call.method(call.object);
+}
+
+struct ContextCall {
+    void* context; // nullptr releases
+    bool ok = false;
+    std::string error;
+};
+
+void RunMakeCurrent(void* argument) {
+    auto& call = *static_cast<ContextCall*>(argument);
+    call.ok = g_sdl.makeCurrent(g_window, call.context) == 0;
+    if (!call.ok) call.error = g_sdl.getError();
+}
+
+void RunSetPriority(void* argument) {
+    SetThreadPriority(GetCurrentThread(), *static_cast<const int*>(argument));
+}
+
+// --- moving the context ------------------------------------------------------
+
+void Fail(const std::wstring& reason) {
+    g_mode.store(Mode::stopped, std::memory_order_relaxed);
+    g_guards.State().armed = 0;
+    log::Write(log::Level::error,
+               L"Render thread stopped, everything stays on the main thread: " + reason);
+}
+
+bool Valid(PROC proc) {
+    const auto value = reinterpret_cast<std::intptr_t>(proc);
+    return value != 0 && value != 1 && value != 2 && value != 3 && value != -1;
+}
+
+// Main thread, game context current.
+bool ResolveGl(std::wstring& error) {
+    const HMODULE gl = GetModuleHandleW(L"opengl32.dll");
+    if (gl == nullptr) {
+        error = L"opengl32.dll is not loaded";
+        return false;
+    }
+    using GetProcFn = PROC(WINAPI*)(LPCSTR);
+    const auto getProc = reinterpret_cast<GetProcFn>(GetProcAddress(gl, "wglGetProcAddress"));
+    g_gl.getString = reinterpret_cast<decltype(g_gl.getString)>(GetProcAddress(gl, "glGetString"));
+    g_gl.flush = reinterpret_cast<decltype(g_gl.flush)>(GetProcAddress(gl, "glFlush"));
+    g_gl.finish = reinterpret_cast<decltype(g_gl.finish)>(GetProcAddress(gl, "glFinish"));
+    if (getProc != nullptr) {
+        const PROC fenceSync = getProc("glFenceSync");
+        const PROC waitSync = getProc("glWaitSync");
+        const PROC deleteSync = getProc("glDeleteSync");
+        if (Valid(fenceSync) && Valid(waitSync) && Valid(deleteSync)) {
+            g_gl.fenceSync = reinterpret_cast<decltype(g_gl.fenceSync)>(fenceSync);
+            g_gl.waitSync = reinterpret_cast<decltype(g_gl.waitSync)>(waitSync);
+            g_gl.deleteSync = reinterpret_cast<decltype(g_gl.deleteSync)>(deleteSync);
+        }
+    }
+    if (g_gl.getString == nullptr || g_gl.flush == nullptr || g_gl.finish == nullptr ||
+        g_gl.fenceSync == nullptr) {
+        error = L"GL functions missing (glFenceSync needs GL 3.2 or ARB_sync)";
+        return false;
+    }
+    return true;
+}
+
+bool Begin() {
+    void* const window = g_sdl.currentWindow();
+    void* const context = g_sdl.currentContext();
+    if (window == nullptr || context == nullptr) return false;
+    g_window = window;
+    g_gameContext = context;
+    std::wstring error;
+    if (!ResolveGl(error)) {
+        Fail(error);
+        return false;
+    }
+    int priority = GetThreadPriority(GetCurrentThread());
+    if (priority != THREAD_PRIORITY_ERROR_RETURN) Handoff(&RunSetPriority, &priority);
+    wchar_t text[192]{};
+    _snwprintf_s(text, _countof(text), _TRUNCATE,
+                 L"Render thread: game context %p on window %p, priority %d; ", context, window,
+                 priority);
+    log::Write(log::Level::info, text + GlString(kGlVersion) + L", " + GlString(kGlRenderer) +
+                                     L"; serial until " + std::to_wstring(kCleanFrames) +
+                                     L" frames in a row need no main-thread GL");
+    g_dirty = true;
+    g_cleanFrames = 0;
+    g_mode.store(Mode::serial, std::memory_order_relaxed);
+    g_guards.State().armed = 1;
+    return true;
+}
+
+bool CreateUploadContext(std::wstring& error) {
+    int share = 0;
+    g_sdl.getAttribute(kSdlShareWithCurrentContext, &share);
+    g_sdl.setAttribute(kSdlShareWithCurrentContext, 1);
+    void* const context = g_sdl.createContext(g_window);
+    g_sdl.setAttribute(kSdlShareWithCurrentContext, share);
+    if (context == nullptr) {
+        error = L"SDL_GL_CreateContext (shared) failed: " + Widen(g_sdl.getError());
+        g_sdl.makeCurrent(g_window, g_gameContext);
+        return false;
+    }
+    g_uploadContext = context;
+    wchar_t text[96]{};
+    _snwprintf_s(text, _countof(text), _TRUNCATE, L"Render thread: upload context %p created; ",
+                 context);
+    log::Write(log::Level::info, text + GlString(kGlVersion));
+    return true;
+}
+
+void LogMove(const wchar_t* what, std::uint64_t count, std::uint64_t ticks) {
+    if (count <= kLoggedMoves || count % 100 == 0) {
+        wchar_t text[160]{};
+        _snwprintf_s(text, _countof(text), _TRUNCATE, L"Render thread: %s (%llu), %.2f ms", what,
+                     static_cast<unsigned long long>(count), static_cast<double>(ticks) / g_ticksPerMs);
+        log::Write(log::Level::info, text);
+    }
+}
+
+bool EnterRender() {
+    const std::uint64_t begin = Now();
+    std::wstring error;
+    if (g_uploadContext == nullptr) {
+        if (!CreateUploadContext(error)) {
+            Fail(error);
+            return false;
+        }
+    } else if (g_sdl.makeCurrent(g_window, g_uploadContext) != 0) {
+        Fail(L"SDL_GL_MakeCurrent(upload context) failed: " + Widen(g_sdl.getError()));
+        return false;
+    }
+    ContextCall take{g_gameContext};
+    Handoff(&RunMakeCurrent, &take);
+    if (!take.ok) {
+        g_sdl.makeCurrent(g_window, g_gameContext);
+        Fail(L"the render thread cannot make the game's context current: " +
+             Widen(take.error.c_str()));
+        return false;
+    }
+    g_mode.store(Mode::render, std::memory_order_relaxed);
+    const std::uint64_t ticks = Now() - begin;
+    Add(g_switchTicks, ticks);
+    Add(g_toRender, 1);
+    LogMove(L"context to the render thread", g_toRender.load(std::memory_order_relaxed), ticks);
+    return true;
+}
+
+void LeaveRender() {
+    const std::uint64_t begin = Now();
+    g_gl.finish(); // the upload context's work completes before the game's context sees it here
+    ContextCall release{nullptr};
+    Handoff(&RunMakeCurrent, &release);
+    if (!release.ok || g_sdl.makeCurrent(g_window, g_gameContext) != 0) {
+        log::Write(log::Level::error,
+                   L"Render thread: cannot take the game's context back to the main thread: " +
+                       Widen(release.ok ? g_sdl.getError() : release.error.c_str()));
+    }
+    g_mode.store(Mode::serial, std::memory_order_relaxed);
+    g_dirty = true;
+    g_cleanFrames = 0;
+    const std::uint64_t ticks = Now() - begin;
+    Add(g_switchTicks, ticks);
+    Add(g_toMain, 1);
+    LogMove(L"context back to the main thread", g_toMain.load(std::memory_order_relaxed), ticks);
+}
+
+// Guard callback: the main thread calls a cLowLevelGraphicsSDL method the
+// simulation does not use, outside the handed-over calls.
+void OnGuardedCall(std::uint32_t slot, std::uintptr_t returnAddress, std::uintptr_t /*self*/) {
+    Add(g_guarded, 1);
+    g_dirty = true;
+    if (g_mode.load(std::memory_order_relaxed) != Mode::render) return;
+    if (g_inHandoff) {
+        if (!g_reportedNestedGuard) {
+            g_reportedNestedGuard = true;
+            wchar_t text[160]{};
+            _snwprintf_s(text, _countof(text), _TRUNCATE,
+                         L"Render thread: slot %u called from RVA 0x%llX during a handoff; it runs "
+                         L"on the upload context",
+                         slot, static_cast<unsigned long long>(returnAddress - g_imageBase));
+            log::Write(log::Level::warning, text);
+        }
+        return;
+    }
+    const std::uint64_t count = g_toMain.load(std::memory_order_relaxed) + 1;
+    if (count <= kLoggedMoves || count % 100 == 0) {
+        wchar_t text[160]{};
+        _snwprintf_s(text, _countof(text), _TRUNCATE,
+                     L"Render thread: main thread calls %hs slot %u (+0x%X) from RVA 0x%llX",
+                     kGraphicsClass, slot, slot * 8,
+                     static_cast<unsigned long long>(returnAddress - g_imageBase));
+        log::Write(log::Level::info, text);
+    }
+    LeaveRender();
+}
+
+// Serial mode: the main thread runs a routed call itself, guards off meanwhile.
+class DirectCall {
+public:
+    DirectCall() : armed_(g_guards.State().armed) { g_guards.State().armed = 0; }
+    ~DirectCall() { g_guards.State().armed = armed_; }
+    DirectCall(const DirectCall&) = delete;
+    DirectCall& operator=(const DirectCall&) = delete;
+
+private:
+    std::uint8_t armed_;
+};
+
+bool OnMainThread() noexcept {
+    return GetCurrentThreadId() == g_mainThread.load(std::memory_order_relaxed);
+}
+
+// --- the routed calls -------------------------------------------------------
+
+void SceneRenderDetour(void* scene, float frameTime, std::uint64_t flags) {
+    if (!OnMainThread()) {
+        g_sceneRender(scene, frameTime, flags);
+        return;
+    }
+    Mode mode = g_mode.load(std::memory_order_relaxed);
+    if (mode == Mode::idle && Begin()) mode = Mode::serial;
+    if (mode == Mode::serial) {
+        if (g_dirty) {
+            g_dirty = false;
+            g_cleanFrames = 0;
+        } else if (++g_cleanFrames >= kCleanFrames) {
+            mode = EnterRender() ? Mode::render : g_mode.load(std::memory_order_relaxed);
+        }
+    }
+    if (mode == Mode::render) {
+        void* fence = nullptr;
+        if (g_ticked) {
+            // The main thread uploads in the tick and VariableUpdate only
+            // (census): a frame without a tick has nothing to fence.
+            fence = g_gl.fenceSync(kGlSyncGpuCommandsComplete, 0);
+            g_gl.flush();
+            Add(g_fences, 1);
+        }
+        g_ticked = false;
+        SceneCall call{scene, frameTime, flags, fence};
+        Handoff(&RunScene, &call);
+        Add(g_frames, 1);
+        return;
+    }
+    g_ticked = false;
+    if (mode == Mode::serial) {
+        Add(g_serialFrames, 1);
+        DirectCall direct;
+        g_sceneRender(scene, frameTime, flags);
+        return;
+    }
+    g_sceneRender(scene, frameTime, flags);
+}
+
+void RouteMethod(MethodFn method, void* object) {
+    if (!OnMainThread()) {
+        method(object);
+        return;
+    }
+    const Mode mode = g_mode.load(std::memory_order_relaxed);
+    if (mode == Mode::render) {
+        MethodCall call{method, object};
+        Handoff(&RunMethod, &call);
+    } else if (mode == Mode::serial) {
+        DirectCall direct;
+        method(object);
+    } else {
+        method(object);
+    }
+}
+
+void PresentDetour(void* graphics) { RouteMethod(g_present, graphics); }
+void FlushDetour(void* graphics) { RouteMethod(g_flush, graphics); }
+
+bool IsSimulationSlot(std::uint32_t slot) {
+    for (const std::uint32_t simulation : kSimulationSlots) {
+        if (slot == simulation) return true;
+    }
+    return false;
+}
+
+template <typename T>
+bool Resolve(HMODULE module, const char* name, T& function) {
+    function = reinterpret_cast<T>(GetProcAddress(module, name));
+    return function != nullptr;
+}
+
+} // namespace
+
+bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& error) {
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    g_ticksPerMs = static_cast<double>(frequency.QuadPart) / 1000.0;
+    g_mainSpinTicks = static_cast<std::uint64_t>(options.mainSpinMicroseconds * g_ticksPerMs / 1000.0);
+    g_renderSpinTicks =
+        static_cast<std::uint64_t>(options.renderSpinMicroseconds * g_ticksPerMs / 1000.0);
+    g_mainThread.store(pe::PrimaryThreadId(), std::memory_order_relaxed);
+
+    const HMODULE sdl = GetModuleHandleW(L"SDL2.dll");
+    if (sdl == nullptr || !Resolve(sdl, "SDL_GL_MakeCurrent", g_sdl.makeCurrent) ||
+        !Resolve(sdl, "SDL_GL_GetCurrentWindow", g_sdl.currentWindow) ||
+        !Resolve(sdl, "SDL_GL_GetCurrentContext", g_sdl.currentContext) ||
+        !Resolve(sdl, "SDL_GL_CreateContext", g_sdl.createContext) ||
+        !Resolve(sdl, "SDL_GL_SetAttribute", g_sdl.setAttribute) ||
+        !Resolve(sdl, "SDL_GL_GetAttribute", g_sdl.getAttribute) ||
+        !Resolve(sdl, "SDL_GetError", g_sdl.getError)) {
+        error = L"SDL2.dll GL context exports not found";
+        return false;
+    }
+
+    pe::Image image{};
+    if (!pe::Load(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)), image)) {
+        error = L"cannot read the executable's PE image";
+        return false;
+    }
+    g_imageBase = image.base;
+    const std::vector<rtti::VTable> tables = rtti::Scan(image);
+    const rtti::VTable* graphics = nullptr;
+    for (const rtti::VTable& table : tables) {
+        if (table.name == kGraphicsClass && table.offset == 0) {
+            graphics = &table;
+            break;
+        }
+    }
+    if (graphics == nullptr || graphics->slots <= kFlushSlot) {
+        error = L"hpl::cLowLevelGraphicsSDL vtable not found or too short";
+        return false;
+    }
+    if (!g_guards.Create(graphics->slots, &OnGuardedCall, error)) return false;
+    g_guards.State().threadId = g_mainThread.load(std::memory_order_relaxed);
+    g_guards.State().armed = 0;
+
+    g_wakeRender = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_wakeMain = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0, &RenderThread, nullptr, 0, &g_renderThread);
+    if (g_wakeRender == nullptr || g_wakeMain == nullptr || thread == nullptr) {
+        error = L"cannot create the render thread";
+        return false;
+    }
+    CloseHandle(thread);
+
+    if (MH_CreateHook(reinterpret_cast<void*>(sceneRender),
+                      reinterpret_cast<void*>(&SceneRenderDetour),
+                      reinterpret_cast<void**>(&g_sceneRender)) != MH_OK) {
+        error = L"MH_CreateHook(cScene::Render) failed";
+        return false;
+    }
+
+    auto** slots = reinterpret_cast<void**>(graphics->address);
+    g_present = reinterpret_cast<MethodFn>(slots[kPresentSlot]);
+    g_flush = reinterpret_cast<MethodFn>(slots[kFlushSlot]);
+    std::uint32_t guarded = 0;
+    for (std::uint32_t slot = 0; slot < graphics->slots; ++slot) {
+        void* replacement = nullptr;
+        if (slot == kPresentSlot) {
+            replacement = reinterpret_cast<void*>(&PresentDetour);
+        } else if (slot == kFlushSlot) {
+            replacement = reinterpret_cast<void*>(&FlushDetour);
+        } else if (IsSimulationSlot(slot)) {
+            continue;
+        } else {
+            replacement = g_guards.Bind(slot, slots[slot]);
+            ++guarded;
+        }
+        if (!pe::WritePointer(slots + slot, replacement)) {
+            error = L"cannot patch cLowLevelGraphicsSDL slot " + std::to_wstring(slot);
+            return false;
+        }
+    }
+    g_installed = true;
+    log::Write(log::Level::info,
+               L"Render thread installed: guards on " + std::to_wstring(guarded) + L" of " +
+                   std::to_wstring(graphics->slots) + L" cLowLevelGraphicsSDL slots; spin " +
+                   std::to_wstring(static_cast<int>(options.mainSpinMicroseconds)) + L"/" +
+                   std::to_wstring(static_cast<int>(options.renderSpinMicroseconds)) + L" us");
+    return true;
+}
+
+bool Installed() noexcept { return g_installed; }
+
+void SetMainThread() noexcept {
+    if (!g_installed) return;
+    g_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_guards.State().threadId = GetCurrentThreadId();
+}
+
+void OnTick() noexcept { g_ticked = true; }
+
+void PostRender(DispatchFn original, void* updater, int message, float step) {
+    if (!g_installed || !OnMainThread()) {
+        original(updater, message, step);
+        return;
+    }
+    const Mode mode = g_mode.load(std::memory_order_relaxed);
+    if (mode == Mode::render) {
+        DispatchCall call{original, updater, message, step};
+        Handoff(&RunDispatch, &call);
+    } else if (mode == Mode::serial) {
+        DirectCall direct;
+        original(updater, message, step);
+    } else {
+        original(updater, message, step);
+    }
+}
+
+void Stop() noexcept {
+    if (!g_installed || !OnMainThread()) return;
+    const Mode mode = g_mode.load(std::memory_order_relaxed);
+    if (mode == Mode::stopped) return;
+    if (mode == Mode::render) LeaveRender();
+    g_mode.store(Mode::stopped, std::memory_order_relaxed);
+    g_guards.State().armed = 0;
+    const Stats stats = Read();
+    wchar_t text[256]{};
+    _snwprintf_s(text, _countof(text), _TRUNCATE,
+                 L"Render thread stopped: %llu frames handed over, %llu serial, %llu context moves "
+                 L"to it and %llu back, %llu guarded calls, %llu fences; waiting %.1f ms, "
+                 L"rendering %.1f ms, switching %.1f ms",
+                 static_cast<unsigned long long>(stats.frames),
+                 static_cast<unsigned long long>(stats.serialFrames),
+                 static_cast<unsigned long long>(stats.toRender),
+                 static_cast<unsigned long long>(stats.toMain),
+                 static_cast<unsigned long long>(stats.guarded),
+                 static_cast<unsigned long long>(stats.fences), stats.waitMs, stats.renderMs,
+                 stats.switchMs);
+    log::Write(log::Level::info, text);
+}
+
+Stats Read() noexcept {
+    Stats stats{};
+    stats.mode = g_mode.load(std::memory_order_relaxed);
+    stats.frames = g_frames.load(std::memory_order_relaxed);
+    stats.serialFrames = g_serialFrames.load(std::memory_order_relaxed);
+    stats.calls = g_calls.load(std::memory_order_relaxed);
+    stats.toRender = g_toRender.load(std::memory_order_relaxed);
+    stats.toMain = g_toMain.load(std::memory_order_relaxed);
+    stats.guarded = g_guarded.load(std::memory_order_relaxed);
+    stats.fences = g_fences.load(std::memory_order_relaxed);
+    const double perMs = g_ticksPerMs > 0.0 ? g_ticksPerMs : 1.0;
+    stats.waitMs = static_cast<double>(g_waitTicks.load(std::memory_order_relaxed)) / perMs;
+    stats.renderMs = static_cast<double>(g_renderTicks.load(std::memory_order_relaxed)) / perMs;
+    stats.switchMs = static_cast<double>(g_switchTicks.load(std::memory_order_relaxed)) / perMs;
+    return stats;
+}
+
+const wchar_t* ModeName(Mode mode) noexcept {
+    switch (mode) {
+    case Mode::idle: return L"idle";
+    case Mode::serial: return L"serial";
+    case Mode::render: return L"render";
+    case Mode::stopped: return L"stopped";
+    }
+    return L"?";
+}
+
+} // namespace soma::renderthread
