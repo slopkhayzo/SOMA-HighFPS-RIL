@@ -47,6 +47,12 @@ struct Settings {
     unsigned int renderThreadMainSpin = 50;   // microseconds
     unsigned int renderThreadRenderSpin = 50;
     bool renderThreadJobs = true; // its own job queue (Phase 4)
+    // The interpolated camera's frustum and projection built into private
+    // copies before the render, which reads those (Phase 5).
+    bool renderThreadCameraCopies = false;
+    // ... but render from the posed live camera and compare every getter
+    // result with its copy (validation).
+    bool renderThreadCameraCopiesVerify = false;
 };
 
 struct LoadResult {

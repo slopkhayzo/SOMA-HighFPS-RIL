@@ -35,6 +35,8 @@ struct Options {
     unsigned int renderThreadMainSpin = 50;
     unsigned int renderThreadRenderSpin = 50;
     bool renderThreadJobs = true;
+    bool renderThreadCameraCopies = false;
+    bool renderThreadCameraCopiesVerify = false;
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

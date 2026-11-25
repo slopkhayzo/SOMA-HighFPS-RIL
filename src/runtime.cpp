@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iomanip>
 #include <limits>
 #include <optional>
@@ -220,6 +221,19 @@ bool g_hasLatestClockSample = false;
 std::atomic<std::uint64_t> g_cameraCaptures{0};
 std::atomic<std::uint64_t> g_cameraCaptureResets{0};
 std::atomic<std::uint64_t> g_cameraOverrides{0};
+// Phase 5 camera copies (see PrepareCameraCopies).
+bool g_cameraCopiesEnabled = false;
+bool g_cameraCopiesVerify = false;
+std::atomic<std::uint64_t> g_cameraVerifyMatches{0};
+std::atomic<std::uint64_t> g_cameraVerifyMismatches{0};
+std::atomic<std::uint64_t> g_cameraCopiesPrepared{0};
+std::atomic<std::uint64_t> g_cameraCopiesUsed{0};
+std::atomic<std::uint64_t> g_cameraCopyReads{0};
+std::atomic<std::uint64_t> g_cameraCopyFlagMismatches{0};
+std::atomic<std::uint64_t> g_cameraCopyInline{0};
+// The flag the render passes to the frustum getters (a graphics capability;
+// -1 until the first render has called them).
+std::atomic<int> g_cameraFrustumFlag{-1};
 std::atomic<std::uint64_t> g_cameraMatrixModeOverrides{0};
 std::atomic<std::uint64_t> g_cameraRestores{0};
 std::atomic<std::uint64_t> g_cameraOverrideUnavailable{0};
@@ -2970,8 +2984,9 @@ float StepLookBlend(const float blend, const bool engaged) noexcept {
 // orientation plus the mouse motion the fixed update has not applied yet.
 void ApplyLookPreview(const camera::Pose& authoritative,
                       const camera::Pose& interpolated,
-                      camera::Pose& rendered) noexcept {
-    g_lookCorrectionActive = false;
+                      camera::Pose& rendered, hands::Matrix& correction,
+                      bool& correctionActive) noexcept {
+    correctionActive = false;
     if (!g_mouseLookPreviewEnabled) return;
     const bool eligible =
         authoritative.rotateMode == camera::kRotateModeEuler &&
@@ -3010,8 +3025,7 @@ void ApplyLookPreview(const camera::Pose& authoritative,
                          g_lookBlendPitch * (target - interpolated.pitch);
         g_lookPitchApplies.fetch_add(1, std::memory_order_relaxed);
     }
-    g_lookCorrectionActive =
-        camera::LookCorrection(rendered, interpolated, g_lookCorrection);
+    correctionActive = camera::LookCorrection(rendered, interpolated, correction);
 }
 
 // Keeps hands and held objects locked to the previewed camera rotation.
@@ -4145,6 +4159,22 @@ void ReportTelemetry(const bool force) {
             << L", restores=" << cameraRestores
             << L", overrideUnavailable=" << cameraOverrideUnavailable
             << L", restoreFailures=" << cameraRestoreFailures;
+    if (g_cameraCopiesEnabled) {
+        message << L"; camera copies prepared="
+                << g_cameraCopiesPrepared.load(std::memory_order_relaxed)
+                << L", used=" << g_cameraCopiesUsed.load(std::memory_order_relaxed)
+                << L", reads=" << g_cameraCopyReads.load(std::memory_order_relaxed)
+                << L", flagMismatches="
+                << g_cameraCopyFlagMismatches.load(std::memory_order_relaxed)
+                << L", inline=" << g_cameraCopyInline.load(std::memory_order_relaxed)
+                << L", flag=" << g_cameraFrustumFlag.load(std::memory_order_relaxed);
+        if (g_cameraCopiesVerify) {
+            message << L", verifyMatches="
+                    << g_cameraVerifyMatches.load(std::memory_order_relaxed)
+                    << L", verifyMismatches="
+                    << g_cameraVerifyMismatches.load(std::memory_order_relaxed);
+        }
+    }
     if (g_mouseLookPreviewEnabled) {
         const mouse::Counts acquired = g_lookPreview.Acquired();
         const mouse::Counts delivered = g_lookPreview.Delivered();
@@ -4962,6 +4992,303 @@ hands::Matrix* SubMeshGetModelMatrixDetour(void* const subMesh,
     return &slot->matrix;
 }
 
+bool CreateHook(void* target, void* detour, void** original, const wchar_t* name,
+                std::wstring& error);
+
+// Phase 5 (research/docs/soma-render-thread-plan.md): the interpolated
+// camera as private copies. The viewport render (0x298630) reads the camera
+// through three getters only: the frustum (0x271B80, which rebuilds the
+// extended frustum at +0x700 when dirty, or tail-calls the base one), the
+// base frustum (0x2719A0, embedded at +0x3F8; also called by a post-effect
+// helper) and the projection (0x271870, +0x74). That helper also reads the
+// camera position at +0x10 directly: it gets the authoritative one.
+// Before the frame, on the main thread, the camera is posed, the getters are
+// called and their results copied, and the camera is restored; during the
+// main viewport's render the getters return the copies, so the render never
+// writes the live camera. cFrustum is plain data (no pointers back into the
+// camera), so a byte copy is complete.
+using CameraFrustumGetter = void* (*)(void* camera, std::uint8_t flag);
+using CameraProjectionGetter = void* (*)(void* camera);
+constexpr std::uintptr_t kCameraFrustumGetterRva = 0x271B80;
+constexpr std::uintptr_t kCameraBaseFrustumGetterRva = 0x2719A0;
+constexpr std::uintptr_t kCameraProjectionGetterRva = 0x271870;
+constexpr std::size_t kCameraProjectionSize = 0x40;
+
+CameraFrustumGetter g_originalCameraFrustum = nullptr;
+CameraFrustumGetter g_originalCameraBaseFrustum = nullptr;
+CameraProjectionGetter g_originalCameraProjection = nullptr;
+void* g_cameraFrustumTarget = nullptr;
+void* g_cameraBaseFrustumTarget = nullptr;
+void* g_cameraProjectionTarget = nullptr;
+
+// The copies first: 8-byte aligned, as the camera's own frustum (+0x3F8).
+struct PreparedCamera {
+    std::array<std::uint8_t, kCameraFrustumSize> frustum{};
+    std::array<std::uint8_t, kCameraFrustumSize> baseFrustum{};
+    std::array<std::uint8_t, kCameraProjectionSize> projection{};
+    hands::Matrix lookCorrection{};
+    camera::Pose rendered{};
+    std::uintptr_t camera = 0;
+    bool ready = false;
+    std::uint8_t flag = 0;
+    bool lookCorrectionActive = false;
+};
+
+// Written by the preparing thread into the slot after the published one.
+std::array<PreparedCamera, 2> g_preparedCameras{};
+std::atomic<std::uint64_t> g_preparedCameraSerial{0};
+
+// The rendering thread's copies, at stable addresses, and the camera they
+// stand for while its viewport renders.
+std::uint64_t g_takenCameraSerial = 0;
+alignas(16) std::array<std::uint8_t, kCameraFrustumSize> g_renderFrustum{};
+alignas(16) std::array<std::uint8_t, kCameraFrustumSize> g_renderBaseFrustum{};
+alignas(16) std::array<std::uint8_t, kCameraProjectionSize> g_renderProjection{};
+std::atomic<std::uintptr_t> g_redirectCamera{0};
+std::atomic<DWORD> g_renderingThread{0};
+std::uint8_t g_redirectFlag = 0;
+// Verify mode: the old path renders from the posed live camera and every
+// getter result is compared with the copy.
+std::atomic<std::uintptr_t> g_verifyCamera{0};
+std::uint32_t g_cameraVerifyReports = 0;
+
+bool OnRenderingThread() noexcept {
+    return GetCurrentThreadId() == g_renderingThread.load(std::memory_order_relaxed);
+}
+
+bool RedirectsCamera(void* const camera) noexcept {
+    return camera != nullptr &&
+           reinterpret_cast<std::uintptr_t>(camera) ==
+               g_redirectCamera.load(std::memory_order_relaxed) &&
+           OnRenderingThread();
+}
+
+bool VerifiesCamera(void* const camera) noexcept {
+    return camera != nullptr &&
+           reinterpret_cast<std::uintptr_t>(camera) ==
+               g_verifyCamera.load(std::memory_order_relaxed) &&
+           OnRenderingThread();
+}
+
+void* CompareWithCopy(const wchar_t* const what, void* const live,
+                      const std::uint8_t* const copy, const std::size_t size) noexcept {
+    if (live == nullptr) return live;
+    const auto* const bytes = static_cast<const std::uint8_t*>(live);
+    std::size_t first = size;
+    std::size_t differing = 0;
+    for (std::size_t index = 0; index < size; ++index) {
+        if (bytes[index] != copy[index]) {
+            if (first == size) first = index;
+            ++differing;
+        }
+    }
+    if (differing == 0) {
+        g_cameraVerifyMatches.fetch_add(1, std::memory_order_relaxed);
+        return live;
+    }
+    g_cameraVerifyMismatches.fetch_add(1, std::memory_order_relaxed);
+    if (g_cameraVerifyReports < 20) {
+        ++g_cameraVerifyReports;
+        wchar_t text[200]{};
+        _snwprintf_s(text, _countof(text), _TRUNCATE,
+                     L"Camera copies verify: %s differs from its copy in %zu bytes, "
+                     L"the first at +0x%zX (session tick %lld)",
+                     what, differing, first,
+                     static_cast<long long>(session::CurrentTick()));
+        log::Write(log::Level::info, text);
+    }
+    return live;
+}
+
+void* CameraFrustumDetour(void* const camera, const std::uint8_t flag) {
+    if (VerifiesCamera(camera) && flag == g_redirectFlag) {
+        return CompareWithCopy(L"the frustum", g_originalCameraFrustum(camera, flag),
+                               g_renderFrustum.data(), g_renderFrustum.size());
+    }
+    if (RedirectsCamera(camera)) {
+        if (flag == g_redirectFlag) {
+            g_cameraCopyReads.fetch_add(1, std::memory_order_relaxed);
+            return g_renderFrustum.data();
+        }
+        g_cameraCopyFlagMismatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (OnRenderingThread()) {
+        g_cameraFrustumFlag.store(flag, std::memory_order_relaxed);
+    }
+    return g_originalCameraFrustum(camera, flag);
+}
+
+void* CameraBaseFrustumDetour(void* const camera, const std::uint8_t flag) {
+    if (VerifiesCamera(camera) && flag == g_redirectFlag) {
+        return CompareWithCopy(L"the base frustum",
+                               g_originalCameraBaseFrustum(camera, flag),
+                               g_renderBaseFrustum.data(), g_renderBaseFrustum.size());
+    }
+    if (RedirectsCamera(camera)) {
+        if (flag == g_redirectFlag) {
+            g_cameraCopyReads.fetch_add(1, std::memory_order_relaxed);
+            return g_renderBaseFrustum.data();
+        }
+        g_cameraCopyFlagMismatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    return g_originalCameraBaseFrustum(camera, flag);
+}
+
+void* CameraProjectionDetour(void* const camera) {
+    if (VerifiesCamera(camera)) {
+        return CompareWithCopy(L"the projection", g_originalCameraProjection(camera),
+                               g_renderProjection.data(), g_renderProjection.size());
+    }
+    if (RedirectsCamera(camera)) {
+        g_cameraCopyReads.fetch_add(1, std::memory_order_relaxed);
+        return g_renderProjection.data();
+    }
+    return g_originalCameraProjection(camera);
+}
+
+// Poses the main camera for the coming frame, copies what the getters build
+// from that pose and restores the camera, then publishes the copies. Runs on
+// the main thread before cScene::Render is handed over, or inline before the
+// viewport render when there is no render thread.
+void PrepareCameraCopies() noexcept {
+    const std::uint64_t serial =
+        g_preparedCameraSerial.load(std::memory_order_relaxed) + 1;
+    PreparedCamera& record = g_preparedCameras[serial % g_preparedCameras.size()];
+    record.camera = 0;
+    record.ready = false;
+    record.lookCorrectionActive = false;
+    const int flag = g_cameraFrustumFlag.load(std::memory_order_relaxed);
+    if (!g_cameraCopiesEnabled || flag < 0 ||
+        !g_telemetryActive.load(std::memory_order_relaxed) ||
+        !g_cameraInterpolationEnabled || !g_hasLatestClockSample ||
+        g_cameraHistoryIdentity == 0) {
+        return;
+    }
+    void* const camera = reinterpret_cast<void*>(g_cameraHistoryIdentity);
+    record.camera = g_cameraHistoryIdentity;
+    record.flag = static_cast<std::uint8_t>(flag);
+    const camera::SampleResult sample =
+        g_cameraHistory.Evaluate(g_latestClockSample);
+    CameraSavedState saved{};
+    if (sample.kind != camera::SampleKind::interpolated ||
+        !SaveCameraState(camera, saved)) {
+        g_preparedCameraSerial.store(serial, std::memory_order_release);
+        return;
+    }
+    camera::Pose rendered = sample.pose;
+    ApplyLookPreview(saved.pose, sample.pose, rendered, record.lookCorrection,
+                     record.lookCorrectionActive);
+    record.rendered = rendered;
+    if (ApplyCameraPose(camera, rendered, saved)) {
+        const void* const frustum = g_originalCameraFrustum(camera, record.flag);
+        const void* const base = g_originalCameraBaseFrustum(camera, record.flag);
+        const void* const projection = g_originalCameraProjection(camera);
+        if (frustum != nullptr && base != nullptr && projection != nullptr) {
+            std::memcpy(record.frustum.data(), frustum, record.frustum.size());
+            std::memcpy(record.baseFrustum.data(), base, record.baseFrustum.size());
+            std::memcpy(record.projection.data(), projection, record.projection.size());
+            record.ready = true;
+        }
+    }
+    if (!RestoreCameraState(camera, saved)) {
+        record.ready = false;
+        g_cameraRestoreFailures.fetch_add(1, std::memory_order_relaxed);
+        g_cameraInterpolationEnabled = false;
+        log::Write(log::Level::error,
+                   L"Camera interpolation disabled: the camera could not be "
+                   L"restored after building its copies.");
+    } else {
+        g_cameraRestores.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (record.ready) {
+        g_cameraCopiesPrepared.fetch_add(1, std::memory_order_relaxed);
+        if (sample.pose.rotateMode == camera::kRotateModeMatrix) {
+            g_cameraMatrixModeOverrides.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    g_preparedCameraSerial.store(serial, std::memory_order_release);
+}
+
+// The rendering thread, at a viewport render: the copies published for this
+// camera since the last ones taken, if any.
+const PreparedCamera* TakePreparedCamera(void* const camera) noexcept {
+    const std::uint64_t serial =
+        g_preparedCameraSerial.load(std::memory_order_acquire);
+    if (serial == g_takenCameraSerial) return nullptr;
+    const PreparedCamera& record =
+        g_preparedCameras[serial % g_preparedCameras.size()];
+    if (record.camera == 0 ||
+        record.camera != reinterpret_cast<std::uintptr_t>(camera)) {
+        return nullptr;
+    }
+    g_takenCameraSerial = serial;
+    return &record;
+}
+
+bool InstallCameraCopies(std::wstring& error) {
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const auto matches = [](const std::uintptr_t address,
+                            std::initializer_list<int> bytes) {
+        const auto* const code = reinterpret_cast<const std::uint8_t*>(address);
+        std::size_t index = 0;
+        for (const int expected : bytes) {
+            if (expected >= 0 && code[index] != static_cast<std::uint8_t>(expected)) {
+                return false;
+            }
+            ++index;
+        }
+        return true;
+    };
+    const std::uintptr_t frustum = base + kCameraFrustumGetterRva;
+    const std::uintptr_t baseFrustum = base + kCameraBaseFrustumGetterRva;
+    const std::uintptr_t projection = base + kCameraProjectionGetterRva;
+    // push rbp; push rsi; push r12; lea rbp,[rsp-70h]; sub rsp,170h;
+    // xorps xmm0,xmm0; movzx r12d,dl
+    if (!matches(frustum, {0x40, 0x55, 0x56, 0x41, 0x54, 0x48, 0x8D, 0x6C, 0x24, 0x90,
+                           0x48, 0x81, 0xEC, 0x70, 0x01, 0x00, 0x00, 0x0F, 0x57, 0xC0,
+                           0x44, 0x0F, 0xB6, 0xE2})) {
+        error = L"the camera frustum getter does not match at RVA 0x271B80";
+        return false;
+    }
+    // push rbp; push r13; sub rsp,0A8h; cmp byte [rcx+70Ch],0
+    if (!matches(baseFrustum, {0x40, 0x55, 0x41, 0x55, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00,
+                               0x00, 0x80, 0xB9, 0x0C, 0x07, 0x00, 0x00, 0x00})) {
+        error = L"the camera base frustum getter does not match at RVA 0x2719A0";
+        return false;
+    }
+    // push rbx; sub rsp,20h; cmp byte [rcx+709h],0; mov rbx,rcx
+    if (!matches(projection, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0x09, 0x07,
+                              0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9})) {
+        error = L"the camera projection getter does not match at RVA 0x271870";
+        return false;
+    }
+    g_cameraFrustumTarget = reinterpret_cast<void*>(frustum);
+    g_cameraBaseFrustumTarget = reinterpret_cast<void*>(baseFrustum);
+    g_cameraProjectionTarget = reinterpret_cast<void*>(projection);
+    if (!CreateHook(g_cameraFrustumTarget, reinterpret_cast<void*>(&CameraFrustumDetour),
+                    reinterpret_cast<void**>(&g_originalCameraFrustum),
+                    L"MH_CreateHook(cCamera::GetFrustum)", error) ||
+        !CreateHook(g_cameraBaseFrustumTarget,
+                    reinterpret_cast<void*>(&CameraBaseFrustumDetour),
+                    reinterpret_cast<void**>(&g_originalCameraBaseFrustum),
+                    L"MH_CreateHook(cCamera base frustum)", error) ||
+        !CreateHook(g_cameraProjectionTarget,
+                    reinterpret_cast<void*>(&CameraProjectionDetour),
+                    reinterpret_cast<void**>(&g_originalCameraProjection),
+                    L"MH_CreateHook(cCamera::GetProjectionMatrix)", error)) {
+        for (void* const target : {g_cameraFrustumTarget, g_cameraBaseFrustumTarget,
+                                   g_cameraProjectionTarget}) {
+            (void)MH_RemoveHook(target);
+        }
+        g_cameraFrustumTarget = nullptr;
+        g_cameraBaseFrustumTarget = nullptr;
+        g_cameraProjectionTarget = nullptr;
+        return false;
+    }
+    g_cameraCopiesEnabled = true;
+    return true;
+}
+
 void ViewportRenderDetour(void* const scene, void* const viewport,
                           const float timeStep,
                           const std::uint64_t flags) {
@@ -4975,6 +5302,52 @@ void ViewportRenderDetour(void* const scene, void* const viewport,
         BeginAgentPoseRender();
     }
 
+    if (active && g_cameraCopiesEnabled && camera != nullptr) {
+        g_renderingThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        // Without a render thread the copies are built here, just before.
+        if (!renderthread::OnRenderThread() &&
+            reinterpret_cast<std::uintptr_t>(camera) == g_cameraHistoryIdentity) {
+            PrepareCameraCopies();
+            g_cameraCopyInline.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (const PreparedCamera* const prepared = TakePreparedCamera(camera)) {
+            if (prepared->ready) {
+                g_renderFrustum = prepared->frustum;
+                g_renderBaseFrustum = prepared->baseFrustum;
+                g_renderProjection = prepared->projection;
+                g_redirectFlag = prepared->flag;
+                g_lookCorrection = prepared->lookCorrection;
+                g_lookCorrectionActive = prepared->lookCorrectionActive;
+                g_cameraOverrides.fetch_add(1, std::memory_order_relaxed);
+                g_cameraCopiesUsed.fetch_add(1, std::memory_order_relaxed);
+            } else if (g_cameraInterpolationEnabled) {
+                g_cameraOverrideUnavailable.fetch_add(1, std::memory_order_relaxed);
+            }
+            CameraSavedState verifySaved{};
+            bool verifyApplied = false;
+            if (prepared->ready && g_cameraCopiesVerify) {
+                // The old path's pose on the live camera, the same pose the
+                // copies were built from; the getters compare.
+                verifyApplied = SaveCameraState(camera, verifySaved) &&
+                                ApplyCameraPose(camera, prepared->rendered, verifySaved);
+                g_verifyCamera.store(prepared->camera, std::memory_order_relaxed);
+            } else if (prepared->ready) {
+                g_redirectCamera.store(prepared->camera, std::memory_order_relaxed);
+            }
+            g_originalViewportRender(scene, viewport, timeStep, flags);
+            g_redirectCamera.store(0, std::memory_order_relaxed);
+            g_verifyCamera.store(0, std::memory_order_relaxed);
+            if (verifyApplied && !RestoreCameraState(camera, verifySaved)) {
+                g_cameraRestoreFailures.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_lookCorrectionActive = false;
+            EndWorldPoseRender();
+            EndAgentPoseRender();
+            EndHandsRender();
+            return;
+        }
+    }
+
     CameraSavedState saved{};
     bool applied = false;
     if (active && g_cameraInterpolationEnabled &&
@@ -4986,7 +5359,8 @@ void ViewportRenderDetour(void* const scene, void* const viewport,
         if (sample.kind == camera::SampleKind::interpolated &&
             SaveCameraState(camera, saved)) {
             camera::Pose rendered = sample.pose;
-            ApplyLookPreview(saved.pose, sample.pose, rendered);
+            ApplyLookPreview(saved.pose, sample.pose, rendered, g_lookCorrection,
+                             g_lookCorrectionActive);
             if (ApplyCameraPose(camera, rendered, saved)) {
                 applied = true;
                 g_cameraOverrides.fetch_add(1,
@@ -5300,6 +5674,11 @@ void RollBackHooks() noexcept {
     if (g_engineRunTarget != nullptr) {
         (void)MH_RemoveHook(g_engineRunTarget);
     }
+    for (void* const target : {g_cameraFrustumTarget, g_cameraBaseFrustumTarget,
+                               g_cameraProjectionTarget}) {
+        if (target != nullptr) (void)MH_RemoveHook(target);
+    }
+    g_cameraCopiesEnabled = false;
     (void)MH_Uninitialize();
     g_originalSdlGlSwapWindow = nullptr;
     g_originalNewtonUpdate = nullptr;
@@ -5677,6 +6056,20 @@ bool Initialize(const target::RuntimeMappings& mappings,
         }
     }
 
+    if (options.renderThreadCameraCopies) {
+        std::wstring copiesError;
+        g_cameraCopiesVerify = options.renderThreadCameraCopiesVerify;
+        if (!options.telemetry || !options.cameraInterpolation) {
+            log::Write(log::Level::error,
+                       L"Camera copies not installed: they need camera interpolation.");
+        } else if (!InstallCameraCopies(copiesError)) {
+            log::Write(log::Level::error, L"Camera copies not installed: " + copiesError);
+        } else {
+            log::Write(log::Level::info,
+                       L"Camera copies installed: the render reads the interpolated camera's "
+                       L"frustum and projection from copies built before it.");
+        }
+    }
     if (options.renderThread) {
         std::wstring renderError;
         renderthread::Options renderOptions{};
@@ -5688,10 +6081,13 @@ bool Initialize(const target::RuntimeMappings& mappings,
                        L"(the updater hook).");
         } else if (!renderthread::Install(mappings.sceneRender, renderOptions, renderError)) {
             log::Write(log::Level::error, L"Render thread not installed: " + renderError);
-        } else if (options.renderThreadJobs && !renderjobs::Install(renderError)) {
-            log::Write(log::Level::error,
-                       L"Render jobs not installed (the render thread shares the engine's "
-                       L"queue): " + renderError);
+        } else {
+            if (g_cameraCopiesEnabled) renderthread::SetBeforeFrame(&PrepareCameraCopies);
+            if (options.renderThreadJobs && !renderjobs::Install(renderError)) {
+                log::Write(log::Level::error,
+                           L"Render jobs not installed (the render thread shares the "
+                           L"engine's queue): " + renderError);
+            }
         }
     }
     // After the session: it checks vtable slots that the census redirects.

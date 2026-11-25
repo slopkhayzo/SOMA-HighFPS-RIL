@@ -84,6 +84,7 @@ std::uint32_t g_cleanFrames = 0;
 bool g_inHandoff = false;
 bool g_reportedNestedGuard = false;
 bool g_ticked = false;
+BeforeFrameFn g_beforeFrame = nullptr;
 
 // Requests run on the render thread in posting order; a handoff waits for it.
 using Work = void (*)(void* argument);
@@ -477,6 +478,7 @@ void SceneRenderDetour(void* scene, float frameTime, std::uint64_t flags) {
             Add(g_fences, 1);
         }
         g_ticked = false;
+        if (g_beforeFrame != nullptr) g_beforeFrame();
         SceneCall call{scene, frameTime, flags, fence};
         Handoff(&RunScene, &call);
         Add(g_frames, 1);
@@ -619,6 +621,12 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
 bool Installed() noexcept { return g_installed; }
 
 std::uint32_t ThreadId() noexcept { return g_renderThread; }
+
+bool OnRenderThread() noexcept {
+    return g_renderThread != 0 && GetCurrentThreadId() == g_renderThread;
+}
+
+void SetBeforeFrame(BeforeFrameFn callback) noexcept { g_beforeFrame = callback; }
 
 void SetMainThread() noexcept {
     if (!g_installed) return;

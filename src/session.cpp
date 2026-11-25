@@ -626,7 +626,10 @@ void WriteBmp(const std::wstring& path, int width, int height, const std::uint8_
 // unwind data), the engine's main thread first, then ends the game so the
 // queue job finishes.
 constexpr double kHangSeconds = 20.0;
+// Any state (menus, loads): no OnDraw at all for this long.
+constexpr double kFrozenSeconds = 60.0;
 std::atomic<std::int32_t> g_watchTick{-1};
+std::atomic<std::uint64_t> g_watchFrames{0};
 std::atomic<DWORD> g_mainThread{0};
 HANDLE g_watchdog = nullptr;
 
@@ -683,21 +686,34 @@ void LogStack(DWORD threadId, const wchar_t* label) {
 DWORD WINAPI WatchdogMain(void*) {
     std::int32_t lastTick = -2;
     double lastChange = 0.0;
+    std::uint64_t lastFrames = 0;
+    double lastFrame = Now();
     for (;;) {
         Sleep(1000);
         if (g_state == State::done || g_state == State::failed) return 0;
         const double now = Now();
+        const std::uint64_t frames = g_watchFrames.load(std::memory_order_relaxed);
+        if (frames != lastFrames) {
+            lastFrames = frames;
+            lastFrame = now;
+        }
+        const bool frozen = now - lastFrame >= kFrozenSeconds;
         const std::int32_t tick = g_watchTick.load(std::memory_order_relaxed);
-        if (g_state != State::running || tick != lastTick) {
+        if (!frozen && (g_state != State::running || tick != lastTick)) {
             lastTick = tick;
             lastChange = now;
             continue;
         }
-        if (now - lastChange < kHangSeconds) continue;
-        log::Write(log::Level::error, L"Watchdog: the session has not ticked for " +
-                                          std::to_wstring(static_cast<int>(kHangSeconds)) +
-                                          L" s (tick " + std::to_wstring(tick) +
-                                          L"); thread stacks follow, then the game is ended.");
+        if (!frozen && now - lastChange < kHangSeconds) continue;
+        log::Write(log::Level::error,
+                   frozen ? L"Watchdog: no frame for " +
+                                std::to_wstring(static_cast<int>(kFrozenSeconds)) +
+                                L" s (state " + std::to_wstring(static_cast<int>(g_state)) +
+                                L"); thread stacks follow, then the game is ended."
+                          : L"Watchdog: the session has not ticked for " +
+                                std::to_wstring(static_cast<int>(kHangSeconds)) + L" s (tick " +
+                                std::to_wstring(tick) +
+                                L"); thread stacks follow, then the game is ended.");
         const DWORD main = g_mainThread.load(std::memory_order_relaxed);
         if (main != 0) LogStack(main, L"main");
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -935,6 +951,7 @@ std::int32_t CurrentTick() noexcept {
 
 void OnFrame() noexcept {
     if (!g_enabled || g_state == State::done) return;
+    g_watchFrames.fetch_add(1, std::memory_order_relaxed);
     static bool announced = false;
     if (!announced) {
         announced = true;

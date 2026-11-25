@@ -60,6 +60,13 @@ struct Stats {
 [[nodiscard]] std::uint32_t ThreadId() noexcept;
 // Main thread, at cEngine::Run entry.
 void SetMainThread() noexcept;
+// True on the render thread.
+[[nodiscard]] bool OnRenderThread() noexcept;
+// Main thread, right before cScene::Render is handed over (render mode only):
+// what the frame needs from game state that the render thread must not touch
+// (the interpolated camera's frustum, Phase 5).
+using BeforeFrameFn = void (*)();
+void SetBeforeFrame(BeforeFrameFn callback) noexcept;
 // Main thread, after each fixed tick (uploads may follow).
 void OnTick() noexcept;
 // Main thread: runs the PostRender updater message (handed over in render mode).
