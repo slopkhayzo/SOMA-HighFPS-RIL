@@ -14,6 +14,7 @@
 #include "presentation_clock.h"
 #include "data_watch.h"
 #include "render_jobs.h"
+#include "time_probe.h"
 #include "visibility_patch.h"
 #include "render_thread.h"
 #include "session.h"
@@ -5756,6 +5757,7 @@ void FinishTelemetry() {
     // The context comes back to the main thread for the engine's shutdown.
     renderthread::Stop();
     datawatch::Report();
+    timeprobe::Report();
     if (const renderjobs::Stats jobs = renderjobs::Read(); jobs.created) {
         log::Write(log::Level::info,
                    L"Render jobs: " + std::to_wstring(jobs.workers) + L" workers, " +
@@ -5784,6 +5786,7 @@ void FinishTelemetry() {
 void EngineRunDetour(void* const self) {
     renderthread::SetMainThread();
     datawatch::SetMainThread();
+    timeprobe::SetMainThread();
     renderjobs::SetEngine(self);
     *census::MainThreadSink() = GetCurrentThreadId();
     *census::PhaseSink() = kPhaseEngine;
@@ -6383,10 +6386,10 @@ bool Initialize(const target::RuntimeMappings& mappings,
                        L"previous render frame's mark.");
         }
     }
-    if (!options.dataWatch.empty()) {
+    const auto parseHexList = [](const std::wstring& text) {
         std::vector<std::uintptr_t> rvas;
         std::wstring item;
-        for (const wchar_t character : options.dataWatch + L",") {
+        for (const wchar_t character : text + L",") {
             if (character != L',') {
                 if (character != L' ') item += character;
                 continue;
@@ -6394,6 +6397,18 @@ bool Initialize(const target::RuntimeMappings& mappings,
             if (!item.empty()) rvas.push_back(std::wcstoull(item.c_str(), nullptr, 16));
             item.clear();
         }
+        return rvas;
+    };
+    if (!options.timeFunctions.empty()) {
+        std::wstring timeError;
+        if (!timeprobe::Install(parseHexList(options.timeFunctions), timeError)) {
+            log::Write(log::Level::error, L"Time probe not installed: " + timeError);
+        } else {
+            log::Write(log::Level::info, L"Time probe installed on " + options.timeFunctions);
+        }
+    }
+    if (!options.dataWatch.empty()) {
+        const std::vector<std::uintptr_t> rvas = parseHexList(options.dataWatch);
         std::wstring watchError;
         if (!datawatch::Install(rvas, watchError)) {
             log::Write(log::Level::error, L"Data watch not installed: " + watchError);

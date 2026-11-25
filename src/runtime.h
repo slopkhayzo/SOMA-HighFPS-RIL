@@ -32,6 +32,7 @@ struct Options {
     bool census = false;
     std::wstring censusExclude;
     std::wstring dataWatch;
+    std::wstring timeFunctions;
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;
     unsigned int renderThreadRenderSpin = 50;

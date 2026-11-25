@@ -45,6 +45,9 @@ struct Settings {
     // Soma.exe RVAs (hex, comma-separated, at most four) to watch with
     // hardware data breakpoints: who accesses them, in which phase.
     std::wstring dataWatch;
+    // Soma.exe RVAs (hex, comma-separated, at most eight) of functions taking
+    // only integer/pointer arguments: inclusive time per call.
+    std::wstring timeFunctions;
     // [RenderThread]: the renderer on a thread of its own (development).
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;   // microseconds

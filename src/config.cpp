@@ -199,6 +199,7 @@ LoadResult Load(const std::wstring& path) {
     (void)ReadText(path, L"Probe", L"CensusExclude", settings.censusExclude);
     (void)ReadText(path, L"Probe", L"CensusDir", settings.session.censusDir);
     (void)ReadText(path, L"Probe", L"DataWatch", settings.dataWatch);
+    (void)ReadText(path, L"Probe", L"TimeFunctions", settings.timeFunctions);
     if (!ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||
         !ReadBool(path, L"RenderThread", L"Enabled", false, settings.renderThread,
                   result.error) ||

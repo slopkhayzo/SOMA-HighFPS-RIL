@@ -298,6 +298,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         options.census = loaded.settings.census;
         options.censusExclude = loaded.settings.censusExclude;
         options.dataWatch = loaded.settings.dataWatch;
+        options.timeFunctions = loaded.settings.timeFunctions;
         options.renderThread = loaded.settings.renderThread;
         options.renderThreadMainSpin = loaded.settings.renderThreadMainSpin;
         options.renderThreadRenderSpin = loaded.settings.renderThreadRenderSpin;
