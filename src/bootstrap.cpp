@@ -297,6 +297,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         options.frameTraceFile = loaded.settings.frameTraceFile;
         options.census = loaded.settings.census;
         options.censusExclude = loaded.settings.censusExclude;
+        options.dataWatch = loaded.settings.dataWatch;
         options.renderThread = loaded.settings.renderThread;
         options.renderThreadMainSpin = loaded.settings.renderThreadMainSpin;
         options.renderThreadRenderSpin = loaded.settings.renderThreadRenderSpin;
@@ -305,6 +306,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         options.renderThreadCameraCopiesVerify =
             loaded.settings.renderThreadCameraCopiesVerify;
         options.renderThreadPaletteCopies = loaded.settings.renderThreadPaletteCopies;
+        options.renderThreadVisibilityPatch = loaded.settings.renderThreadVisibilityPatch;
         options.renderThreadPaletteCopiesVerify =
             loaded.settings.renderThreadPaletteCopiesVerify;
         if (!runtimeMappings.ok ||

@@ -31,6 +31,7 @@ struct Options {
     std::wstring frameTraceFile;
     bool census = false;
     std::wstring censusExclude;
+    std::wstring dataWatch;
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;
     unsigned int renderThreadRenderSpin = 50;
@@ -38,6 +39,7 @@ struct Options {
     bool renderThreadCameraCopies = false;
     bool renderThreadCameraCopiesVerify = false;
     bool renderThreadPaletteCopies = false;
+    bool renderThreadVisibilityPatch = false;
     bool renderThreadPaletteCopiesVerify = false;
 };
 

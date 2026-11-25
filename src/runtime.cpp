@@ -12,7 +12,9 @@
 #include "pe_image.h"
 #include "phases.h"
 #include "presentation_clock.h"
+#include "data_watch.h"
 #include "render_jobs.h"
+#include "visibility_patch.h"
 #include "render_thread.h"
 #include "session.h"
 #include "world_mapping.h"
@@ -28,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <initializer_list>
 #include <iomanip>
 #include <limits>
@@ -35,6 +38,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace soma::runtime {
 namespace {
@@ -5751,6 +5755,7 @@ void ReportHandsTelemetry() {
 void FinishTelemetry() {
     // The context comes back to the main thread for the engine's shutdown.
     renderthread::Stop();
+    datawatch::Report();
     if (const renderjobs::Stats jobs = renderjobs::Read(); jobs.created) {
         log::Write(log::Level::info,
                    L"Render jobs: " + std::to_wstring(jobs.workers) + L" workers, " +
@@ -5778,6 +5783,7 @@ void FinishTelemetry() {
 
 void EngineRunDetour(void* const self) {
     renderthread::SetMainThread();
+    datawatch::SetMainThread();
     renderjobs::SetEngine(self);
     *census::MainThreadSink() = GetCurrentThreadId();
     *census::PhaseSink() = kPhaseEngine;
@@ -6364,6 +6370,35 @@ bool Initialize(const target::RuntimeMappings& mappings,
                            L" vtable slots, " + std::to_wstring(stats.glSlots) +
                            L" GL imports, " + std::to_wstring(stats.glewVariables) +
                            L" GLEW variables.");
+        }
+    }
+    if (options.renderThreadVisibilityPatch) {
+        std::wstring visibilityError;
+        if (!visibility::Install(visibilityError)) {
+            log::Write(log::Level::error,
+                       L"Visibility patch not installed: " + visibilityError);
+        } else {
+            log::Write(log::Level::info,
+                       L"Visibility patch installed: four simulation checks accept the "
+                       L"previous render frame's mark.");
+        }
+    }
+    if (!options.dataWatch.empty()) {
+        std::vector<std::uintptr_t> rvas;
+        std::wstring item;
+        for (const wchar_t character : options.dataWatch + L",") {
+            if (character != L',') {
+                if (character != L' ') item += character;
+                continue;
+            }
+            if (!item.empty()) rvas.push_back(std::wcstoull(item.c_str(), nullptr, 16));
+            item.clear();
+        }
+        std::wstring watchError;
+        if (!datawatch::Install(rvas, watchError)) {
+            log::Write(log::Level::error, L"Data watch not installed: " + watchError);
+        } else {
+            log::Write(log::Level::info, L"Data watch installed on " + options.dataWatch);
         }
     }
     const MH_STATUS enableStatus = MH_EnableHook(MH_ALL_HOOKS);

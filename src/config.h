@@ -42,6 +42,9 @@ struct Settings {
     // frame phase and thread (heavy; development only).
     bool census = false;
     std::wstring censusExclude = L"std::,Concurrency::";
+    // Soma.exe RVAs (hex, comma-separated, at most four) to watch with
+    // hardware data breakpoints: who accesses them, in which phase.
+    std::wstring dataWatch;
     // [RenderThread]: the renderer on a thread of its own (development).
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;   // microseconds
@@ -57,6 +60,9 @@ struct Settings {
     // instead of written into the mesh (Phase 5); verify writes both and
     // compares.
     bool renderThreadPaletteCopies = false;
+    // Simulation-side "drawn in the current render frame" checks accept the
+    // previous frame too (needed once culling overlaps the tick).
+    bool renderThreadVisibilityPatch = false;
     bool renderThreadPaletteCopiesVerify = false;
 };
 

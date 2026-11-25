@@ -78,6 +78,8 @@ add_library(SomaFpsFix MODULE
     src/guard_thunks.cpp
     src/pe_image.cpp
     src/render_jobs.cpp
+    src/data_watch.cpp
+    src/visibility_patch.cpp
     src/render_thread.cpp
     src/rtti.cpp
     src/runtime.cpp
@@ -178,6 +180,10 @@ if(BUILD_TESTING)
         tests/camera_interpolation_tests.cpp)
     target_link_libraries(camera_interpolation_tests PRIVATE soma_portable)
 
+    add_executable(visibility_patch_tests tests/visibility_patch_tests.cpp
+        src/visibility_patch.cpp)
+    target_link_libraries(visibility_patch_tests PRIVATE soma_portable)
+
     add_executable(session_track_tests tests/session_track_tests.cpp)
     target_link_libraries(session_track_tests PRIVATE soma_portable)
     add_executable(frame_cadence_tests tests/frame_cadence_tests.cpp)
@@ -227,6 +233,8 @@ if(BUILD_TESTING)
         src/guard_thunks.cpp
         src/pe_image.cpp
         src/render_jobs.cpp
+        src/data_watch.cpp
+        src/visibility_patch.cpp
         src/render_thread.cpp
         src/rtti.cpp
         src/runtime.cpp
@@ -252,6 +260,7 @@ if(BUILD_TESTING)
             camera_interpolation_tests
             frame_cadence_tests
             session_track_tests
+            visibility_patch_tests
             hands_mapping_tests
             mouse_look_preview_tests
             gui_mouse_mapping_tests
@@ -291,6 +300,7 @@ if(BUILD_TESTING)
     add_test(NAME render_unlock COMMAND render_unlock_tests)
     add_test(NAME config COMMAND config_tests)
     add_test(NAME session_track COMMAND session_track_tests)
+    add_test(NAME visibility_patch COMMAND visibility_patch_tests)
     add_test(
         NAME asi_bootstrap_rejects_incompatible_host
         COMMAND asi_bootstrap_host "$<TARGET_FILE:SomaFpsFix>"

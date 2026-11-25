@@ -198,6 +198,7 @@ LoadResult Load(const std::wstring& path) {
     (void)ReadText(path, L"Probe", L"FrameTraceFile", settings.frameTraceFile);
     (void)ReadText(path, L"Probe", L"CensusExclude", settings.censusExclude);
     (void)ReadText(path, L"Probe", L"CensusDir", settings.session.censusDir);
+    (void)ReadText(path, L"Probe", L"DataWatch", settings.dataWatch);
     if (!ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||
         !ReadBool(path, L"RenderThread", L"Enabled", false, settings.renderThread,
                   result.error) ||
@@ -211,6 +212,8 @@ LoadResult Load(const std::wstring& path) {
                   settings.renderThreadCameraCopies, result.error) ||
         !ReadBool(path, L"RenderThread", L"CameraCopiesVerify", false,
                   settings.renderThreadCameraCopiesVerify, result.error) ||
+        !ReadBool(path, L"RenderThread", L"VisibilityPatch", false,
+                  settings.renderThreadVisibilityPatch, result.error) ||
         !ReadBool(path, L"RenderThread", L"PaletteCopies", false,
                   settings.renderThreadPaletteCopies, result.error) ||
         !ReadBool(path, L"RenderThread", L"PaletteCopiesVerify", false,
