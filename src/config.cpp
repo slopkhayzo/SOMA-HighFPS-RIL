@@ -210,7 +210,11 @@ LoadResult Load(const std::wstring& path) {
         !ReadBool(path, L"RenderThread", L"CameraCopies", false,
                   settings.renderThreadCameraCopies, result.error) ||
         !ReadBool(path, L"RenderThread", L"CameraCopiesVerify", false,
-                  settings.renderThreadCameraCopiesVerify, result.error)) {
+                  settings.renderThreadCameraCopiesVerify, result.error) ||
+        !ReadBool(path, L"RenderThread", L"PaletteCopies", false,
+                  settings.renderThreadPaletteCopies, result.error) ||
+        !ReadBool(path, L"RenderThread", L"PaletteCopiesVerify", false,
+                  settings.renderThreadPaletteCopiesVerify, result.error)) {
         return result;
     }
     if (!ReadBoundedUnsigned(path, L"Session", L"StartDelaySeconds", 5, 0, 600,

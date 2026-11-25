@@ -511,6 +511,82 @@ std::atomic<std::uint64_t> g_agentModelSameTickMutation{0};
 std::atomic<std::uint64_t> g_agentModelDiscontinuity{0};
 std::atomic<std::uint64_t> g_agentModelSlotFull{0};
 
+// Phase 5 palette copies (research/docs/soma-render-thread-plan.md). The
+// renderer reads a skinned mesh's GPU palette (cMeshEntity+0x360) only
+// through cSubMeshEntity slot 33 (0x3388E0); the bone matrices (+0x340)
+// only in UpdateGraphicsForFrame and slot 12's CPU-skinning loop. With
+// copies on, interpolated GPU vectors go to the pose slot's own buffer,
+// published here for slot 33, and the interpolated matrices stay in the
+// mesh only until slot 12 returns. One writer (the rendering thread, in
+// UpdateGraphicsForFrame); readers are the renderer and its workers.
+bool g_paletteCopiesEnabled = false;
+bool g_paletteCopiesVerify = false;
+struct PaletteCopyEntry {
+    std::atomic<std::uintptr_t> mesh{0};
+    std::atomic<const SkinningVector*> vectors{nullptr};
+    std::atomic<std::uint64_t> frame{0};
+};
+constexpr std::size_t kPaletteCopyEntries = 512;
+constexpr std::size_t kPaletteCopyProbes = 16;
+std::array<PaletteCopyEntry, kPaletteCopyEntries> g_paletteCopies{};
+std::atomic<std::uint64_t> g_paletteFrame{1};
+std::atomic<std::uint64_t> g_paletteCopiesPublished{0};
+std::atomic<std::uint64_t> g_paletteCopyTableFull{0};
+std::atomic<std::uint64_t> g_paletteCopyReads{0};
+std::atomic<std::uint64_t> g_paletteMatrixRestores{0};
+std::atomic<std::uint64_t> g_paletteVerifyMatches{0};
+std::atomic<std::uint64_t> g_paletteVerifyMismatches{0};
+
+std::size_t PaletteCopyHash(const std::uintptr_t mesh) noexcept {
+    return static_cast<std::size_t>((mesh >> 4) * 0x9E3779B97F4A7C15ULL >> 40);
+}
+
+// Rendering thread. An entry is valid for the frame it was published in; a
+// stale entry is invalidated (frame 0) before it is reused.
+void PublishPaletteCopy(void* const mesh, const SkinningVector* const vectors) noexcept {
+    const auto key = reinterpret_cast<std::uintptr_t>(mesh);
+    const std::uint64_t frame = g_paletteFrame.load(std::memory_order_relaxed);
+    const std::size_t start = PaletteCopyHash(key);
+    PaletteCopyEntry* reusable = nullptr;
+    for (std::size_t probe = 0; probe < kPaletteCopyProbes; ++probe) {
+        PaletteCopyEntry& entry = g_paletteCopies[(start + probe) % kPaletteCopyEntries];
+        const std::uintptr_t current = entry.mesh.load(std::memory_order_relaxed);
+        if (current == key) {
+            reusable = &entry;
+            break;
+        }
+        if (reusable == nullptr &&
+            (current == 0 || entry.frame.load(std::memory_order_relaxed) != frame)) {
+            reusable = &entry;
+        }
+    }
+    if (reusable == nullptr) {
+        g_paletteCopyTableFull.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    reusable->frame.store(0, std::memory_order_release);
+    reusable->mesh.store(key, std::memory_order_relaxed);
+    reusable->vectors.store(vectors, std::memory_order_relaxed);
+    reusable->frame.store(frame, std::memory_order_release);
+    g_paletteCopiesPublished.fetch_add(1, std::memory_order_relaxed);
+}
+
+const SkinningVector* FindPaletteCopy(const std::uintptr_t mesh) noexcept {
+    const std::uint64_t frame = g_paletteFrame.load(std::memory_order_acquire);
+    const std::size_t start = PaletteCopyHash(mesh);
+    for (std::size_t probe = 0; probe < kPaletteCopyProbes; ++probe) {
+        const PaletteCopyEntry& entry =
+            g_paletteCopies[(start + probe) % kPaletteCopyEntries];
+        if (entry.frame.load(std::memory_order_acquire) != frame) continue;
+        if (entry.mesh.load(std::memory_order_relaxed) != mesh) continue;
+        const SkinningVector* const vectors =
+            entry.vectors.load(std::memory_order_relaxed);
+        if (entry.frame.load(std::memory_order_acquire) != frame) return nullptr;
+        return vectors;
+    }
+    return nullptr;
+}
+
 struct AgentPoseSlot {
     std::uintptr_t mesh = 0;
     std::uintptr_t agent = 0;
@@ -522,6 +598,9 @@ struct AgentPoseSlot {
     pose::Pose overridePose{};
     std::array<hands::Matrix, pose::kMaximumBones> matrixRestore{};
     std::array<SkinningVector, pose::kMaximumBones * 2> skinningRestore{};
+    // Palette copies (Phase 5): the interpolated GPU vectors, served through
+    // cSubMeshEntity slot 33 instead of written to the mesh.
+    std::array<SkinningVector, pose::kMaximumBones * 2> skinningCopy{};
     hands::Matrix* matrixOverrideBuffer = nullptr;
     SkinningVector* skinningOverrideBuffer = nullptr;
     std::size_t skinningVectorCount = 0;
@@ -585,6 +664,9 @@ struct WorldPoseSlot {
     pose::Pose overridePose{};
     std::array<hands::Matrix, pose::kMaximumBones> matrixRestore{};
     std::array<SkinningVector, pose::kMaximumBones * 2> skinningRestore{};
+    // Palette copies (Phase 5): the interpolated GPU vectors, served through
+    // cSubMeshEntity slot 33 instead of written to the mesh.
+    std::array<SkinningVector, pose::kMaximumBones * 2> skinningCopy{};
     hands::Matrix* matrixOverrideBuffer = nullptr;
     SkinningVector* skinningOverrideBuffer = nullptr;
     std::size_t skinningVectorCount = 0;
@@ -1813,10 +1895,11 @@ WorldPoseSlot* FindWorldPoseSlot(const std::uintptr_t mesh,
 }
 
 bool RestoreWorldPoseSlot(WorldPoseSlot& slot) noexcept {
+    // With palette copies the GPU vectors were never written (no buffer).
     if (!slot.overridden || slot.matrixOverrideBuffer == nullptr ||
-        slot.skinningOverrideBuffer == nullptr ||
         slot.overridePose.boneCount == 0 ||
-        slot.skinningVectorCount != slot.overridePose.boneCount * 2) {
+        (slot.skinningOverrideBuffer != nullptr &&
+         slot.skinningVectorCount != slot.overridePose.boneCount * 2)) {
         return false;
     }
     const std::size_t matrixBytes =
@@ -1825,8 +1908,10 @@ bool RestoreWorldPoseSlot(WorldPoseSlot& slot) noexcept {
         slot.skinningVectorCount * sizeof(SkinningVector);
     std::memcpy(slot.matrixOverrideBuffer, slot.matrixRestore.data(),
                 matrixBytes);
-    std::memcpy(slot.skinningOverrideBuffer, slot.skinningRestore.data(),
-                vectorBytes);
+    if (slot.skinningOverrideBuffer != nullptr) {
+        std::memcpy(slot.skinningOverrideBuffer, slot.skinningRestore.data(),
+                    vectorBytes);
+    }
     slot.matrixOverrideBuffer = nullptr;
     slot.skinningOverrideBuffer = nullptr;
     slot.skinningVectorCount = 0;
@@ -1940,10 +2025,20 @@ void CaptureAndApplyWorldPose(void* const mesh) noexcept {
         return;
     }
 
+    // Palette copies: the GPU vectors go to the slot's own buffer (verify
+    // mode writes both and compares at slot 33).
+    const bool writeLiveVectors = !g_paletteCopiesEnabled || g_paletteCopiesVerify;
+    SkinningVectorView copy{slot->skinningCopy.data(), vectors.count};
+    if (g_paletteCopiesEnabled && !BuildSkinningVectors(sampled.pose, copy)) {
+        g_worldPoseRejected.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     std::memcpy(slot->matrixRestore.data(), matrices.begin, matrixBytes);
-    std::memcpy(slot->skinningRestore.data(), vectors.begin, vectorBytes);
+    if (writeLiveVectors) {
+        std::memcpy(slot->skinningRestore.data(), vectors.begin, vectorBytes);
+    }
     std::memcpy(matrixBuffer, sampled.pose.bones.data(), matrixBytes);
-    if (!BuildSkinningVectors(sampled.pose, vectors)) {
+    if (writeLiveVectors && !BuildSkinningVectors(sampled.pose, vectors)) {
         std::memcpy(matrixBuffer, slot->matrixRestore.data(), matrixBytes);
         std::memcpy(vectors.begin, slot->skinningRestore.data(), vectorBytes);
         g_worldPoseRejected.fetch_add(1, std::memory_order_relaxed);
@@ -1951,9 +2046,10 @@ void CaptureAndApplyWorldPose(void* const mesh) noexcept {
     }
     slot->overridePose = sampled.pose;
     slot->matrixOverrideBuffer = matrixBuffer;
-    slot->skinningOverrideBuffer = vectors.begin;
-    slot->skinningVectorCount = vectors.count;
+    slot->skinningOverrideBuffer = writeLiveVectors ? vectors.begin : nullptr;
+    slot->skinningVectorCount = writeLiveVectors ? vectors.count : 0;
     slot->overridden = true;
+    if (g_paletteCopiesEnabled) PublishPaletteCopy(mesh, slot->skinningCopy.data());
     g_worldPoseApplies.fetch_add(1, std::memory_order_relaxed);
     if (ragdoll) {
         g_ragdollPoseApplies.fetch_add(1, std::memory_order_relaxed);
@@ -2031,10 +2127,11 @@ AgentPoseSlot* FindAgentPoseSlot(const std::uintptr_t mesh,
 }
 
 bool RestoreAgentPoseSlot(AgentPoseSlot& slot) noexcept {
+    // With palette copies the GPU vectors were never written (no buffer).
     if (!slot.overridden || slot.matrixOverrideBuffer == nullptr ||
-        slot.skinningOverrideBuffer == nullptr ||
         slot.overridePose.boneCount == 0 ||
-        slot.skinningVectorCount != slot.overridePose.boneCount * 2) {
+        (slot.skinningOverrideBuffer != nullptr &&
+         slot.skinningVectorCount != slot.overridePose.boneCount * 2)) {
         return false;
     }
     const std::size_t matrixBytes =
@@ -2043,8 +2140,10 @@ bool RestoreAgentPoseSlot(AgentPoseSlot& slot) noexcept {
         slot.skinningVectorCount * sizeof(SkinningVector);
     std::memcpy(slot.matrixOverrideBuffer, slot.matrixRestore.data(),
                 matrixBytes);
-    std::memcpy(slot.skinningOverrideBuffer, slot.skinningRestore.data(),
-                vectorBytes);
+    if (slot.skinningOverrideBuffer != nullptr) {
+        std::memcpy(slot.skinningOverrideBuffer, slot.skinningRestore.data(),
+                    vectorBytes);
+    }
     slot.matrixOverrideBuffer = nullptr;
     slot.skinningOverrideBuffer = nullptr;
     slot.skinningVectorCount = 0;
@@ -2143,10 +2242,20 @@ void CaptureAndApplyAgentPose(void* const mesh) noexcept {
         return;
     }
 
+    // Palette copies: the GPU vectors go to the slot's own buffer (verify
+    // mode writes both and compares at slot 33).
+    const bool writeLiveVectors = !g_paletteCopiesEnabled || g_paletteCopiesVerify;
+    SkinningVectorView copy{slot->skinningCopy.data(), vectors.count};
+    if (g_paletteCopiesEnabled && !BuildSkinningVectors(sampled.pose, copy)) {
+        g_agentPoseRejected.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     std::memcpy(slot->matrixRestore.data(), matrices.begin, matrixBytes);
-    std::memcpy(slot->skinningRestore.data(), vectors.begin, vectorBytes);
+    if (writeLiveVectors) {
+        std::memcpy(slot->skinningRestore.data(), vectors.begin, vectorBytes);
+    }
     std::memcpy(matrixBuffer, sampled.pose.bones.data(), matrixBytes);
-    if (!BuildSkinningVectors(sampled.pose, vectors)) {
+    if (writeLiveVectors && !BuildSkinningVectors(sampled.pose, vectors)) {
         std::memcpy(matrixBuffer, slot->matrixRestore.data(), matrixBytes);
         std::memcpy(vectors.begin, slot->skinningRestore.data(), vectorBytes);
         g_agentPoseRejected.fetch_add(1, std::memory_order_relaxed);
@@ -2154,9 +2263,10 @@ void CaptureAndApplyAgentPose(void* const mesh) noexcept {
     }
     slot->overridePose = sampled.pose;
     slot->matrixOverrideBuffer = matrixBuffer;
-    slot->skinningOverrideBuffer = vectors.begin;
-    slot->skinningVectorCount = vectors.count;
+    slot->skinningOverrideBuffer = writeLiveVectors ? vectors.begin : nullptr;
+    slot->skinningVectorCount = writeLiveVectors ? vectors.count : 0;
     slot->overridden = true;
+    if (g_paletteCopiesEnabled) PublishPaletteCopy(mesh, slot->skinningCopy.data());
     g_agentPoseApplies.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -4175,6 +4285,20 @@ void ReportTelemetry(const bool force) {
                     << g_cameraVerifyMismatches.load(std::memory_order_relaxed);
         }
     }
+    if (g_paletteCopiesEnabled) {
+        message << L"; palette copies published="
+                << g_paletteCopiesPublished.load(std::memory_order_relaxed)
+                << L", reads=" << g_paletteCopyReads.load(std::memory_order_relaxed)
+                << L", matrixRestores="
+                << g_paletteMatrixRestores.load(std::memory_order_relaxed)
+                << L", tableFull=" << g_paletteCopyTableFull.load(std::memory_order_relaxed);
+        if (g_paletteCopiesVerify) {
+            message << L", verifyMatches="
+                    << g_paletteVerifyMatches.load(std::memory_order_relaxed)
+                    << L", verifyMismatches="
+                    << g_paletteVerifyMismatches.load(std::memory_order_relaxed);
+        }
+    }
     if (g_mouseLookPreviewEnabled) {
         const mouse::Counts acquired = g_lookPreview.Acquired();
         const mouse::Counts delivered = g_lookPreview.Delivered();
@@ -5289,6 +5413,117 @@ bool InstallCameraCopies(std::wstring& error) {
     return true;
 }
 
+// cSubMeshEntity slot 12 (per-frame graphics update, 0x338900): runs
+// cMeshEntity::UpdateGraphicsForFrame, then skins vertices on the CPU from
+// the bone matrices for meshes with a CPU vertex copy. With palette copies
+// the interpolated matrices are put back to the authoritative ones as soon
+// as it returns. Arguments are passed through untouched.
+using SubMeshUpdateFn = void* (*)(void* subMesh, void* a1, void* a2, void* a3);
+using SubMeshPaletteFn = void* (*)(void* subMesh);
+constexpr std::uintptr_t kSubMeshUpdateRva = 0x338900;
+constexpr std::uintptr_t kSubMeshPaletteRva = 0x3388E0;
+constexpr std::size_t kSubMeshOwnerMesh = 0x1C8;
+SubMeshUpdateFn g_originalSubMeshUpdate = nullptr;
+SubMeshPaletteFn g_originalSubMeshPalette = nullptr;
+void* g_subMeshUpdateTarget = nullptr;
+void* g_subMeshPaletteTarget = nullptr;
+std::uint32_t g_paletteVerifyReports = 0;
+
+void* SubMeshUpdateDetour(void* const subMesh, void* const a1, void* const a2,
+                          void* const a3) {
+    void* const result = g_originalSubMeshUpdate(subMesh, a1, a2, a3);
+    if (g_paletteCopiesEnabled && !g_paletteCopiesVerify) {
+        void* const mesh =
+            *reinterpret_cast<void* const*>(static_cast<std::uint8_t*>(subMesh) +
+                                            kSubMeshOwnerMesh);
+        if (mesh != nullptr) {
+            const std::uint64_t before = g_worldPoseRestores.load(std::memory_order_relaxed) +
+                                         g_agentPoseRestores.load(std::memory_order_relaxed);
+            RestoreWorldPoseBeforeUpdate(mesh);
+            RestoreAgentPoseBeforeUpdate(mesh);
+            if (g_worldPoseRestores.load(std::memory_order_relaxed) +
+                    g_agentPoseRestores.load(std::memory_order_relaxed) != before) {
+                g_paletteMatrixRestores.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    return result;
+}
+
+// Slot 33 (0x3388E0): the mesh's GPU palette, two vectors per bone.
+void* SubMeshPaletteDetour(void* const subMesh) {
+    void* const original = g_originalSubMeshPalette(subMesh);
+    if (!g_paletteCopiesEnabled || original == nullptr) return original;
+    const auto mesh = *reinterpret_cast<const std::uintptr_t*>(
+        static_cast<const std::uint8_t*>(subMesh) + kSubMeshOwnerMesh);
+    const SkinningVector* const copy = mesh != 0 ? FindPaletteCopy(mesh) : nullptr;
+    if (copy == nullptr) return original;
+    if (!g_paletteCopiesVerify) {
+        g_paletteCopyReads.fetch_add(1, std::memory_order_relaxed);
+        return const_cast<SkinningVector*>(copy);
+    }
+    SkinningVectorView live{};
+    if (ReadHandsSkinningVectors(reinterpret_cast<void*>(mesh), live) &&
+        std::memcmp(live.begin, copy, live.count * sizeof(SkinningVector)) == 0) {
+        g_paletteVerifyMatches.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_paletteVerifyMismatches.fetch_add(1, std::memory_order_relaxed);
+        if (g_paletteVerifyReports < 20) {
+            ++g_paletteVerifyReports;
+            log::Write(log::Level::info,
+                       L"Palette copies verify: a mesh's GPU palette differs from its copy "
+                       L"(session tick " + std::to_wstring(session::CurrentTick()) + L")");
+        }
+    }
+    return original;
+}
+
+bool InstallPaletteCopies(std::wstring& error) {
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const auto matches = [](const std::uintptr_t address,
+                            std::initializer_list<int> bytes) {
+        const auto* const code = reinterpret_cast<const std::uint8_t*>(address);
+        std::size_t index = 0;
+        for (const int expected : bytes) {
+            if (expected >= 0 && code[index] != static_cast<std::uint8_t>(expected)) {
+                return false;
+            }
+            ++index;
+        }
+        return true;
+    };
+    const std::uintptr_t update = base + kSubMeshUpdateRva;
+    const std::uintptr_t palette = base + kSubMeshPaletteRva;
+    // push rbx; sub rsp,70h; mov rbx,rcx; mov rcx,[rcx+1C8h]; call (UpdateGraphicsForFrame)
+    if (!matches(update, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0xD9, 0x48, 0x8B,
+                          0x89, 0xC8, 0x01, 0x00, 0x00, 0xE8})) {
+        error = L"cSubMeshEntity slot 12 does not match at RVA 0x338900";
+        return false;
+    }
+    // mov rax,[rcx+1C8h]; test rax,rax; je; mov rax,[rax+360h]
+    if (!matches(palette, {0x48, 0x8B, 0x81, 0xC8, 0x01, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74,
+                           -1, 0x48, 0x8B, 0x80, 0x60, 0x03, 0x00, 0x00})) {
+        error = L"cSubMeshEntity slot 33 does not match at RVA 0x3388E0";
+        return false;
+    }
+    g_subMeshUpdateTarget = reinterpret_cast<void*>(update);
+    g_subMeshPaletteTarget = reinterpret_cast<void*>(palette);
+    if (!CreateHook(g_subMeshUpdateTarget, reinterpret_cast<void*>(&SubMeshUpdateDetour),
+                    reinterpret_cast<void**>(&g_originalSubMeshUpdate),
+                    L"MH_CreateHook(cSubMeshEntity slot 12)", error) ||
+        !CreateHook(g_subMeshPaletteTarget, reinterpret_cast<void*>(&SubMeshPaletteDetour),
+                    reinterpret_cast<void**>(&g_originalSubMeshPalette),
+                    L"MH_CreateHook(cSubMeshEntity slot 33)", error)) {
+        (void)MH_RemoveHook(g_subMeshUpdateTarget);
+        (void)MH_RemoveHook(g_subMeshPaletteTarget);
+        g_subMeshUpdateTarget = nullptr;
+        g_subMeshPaletteTarget = nullptr;
+        return false;
+    }
+    g_paletteCopiesEnabled = true;
+    return true;
+}
+
 void ViewportRenderDetour(void* const scene, void* const viewport,
                           const float timeStep,
                           const std::uint64_t flags) {
@@ -5296,6 +5531,9 @@ void ViewportRenderDetour(void* const scene, void* const viewport,
         g_telemetryActive.load(std::memory_order_relaxed);
     void* const camera = active ? ResolveViewportCamera(viewport) : nullptr;
     if (active) {
+        if (g_paletteCopiesEnabled) {
+            g_paletteFrame.fetch_add(1, std::memory_order_release);
+        }
         RecordCameraTelemetry(camera);
         BeginHandsRender();
         BeginWorldPoseRender();
@@ -5679,6 +5917,10 @@ void RollBackHooks() noexcept {
         if (target != nullptr) (void)MH_RemoveHook(target);
     }
     g_cameraCopiesEnabled = false;
+    for (void* const target : {g_subMeshUpdateTarget, g_subMeshPaletteTarget}) {
+        if (target != nullptr) (void)MH_RemoveHook(target);
+    }
+    g_paletteCopiesEnabled = false;
     (void)MH_Uninitialize();
     g_originalSdlGlSwapWindow = nullptr;
     g_originalNewtonUpdate = nullptr;
@@ -6068,6 +6310,21 @@ bool Initialize(const target::RuntimeMappings& mappings,
             log::Write(log::Level::info,
                        L"Camera copies installed: the render reads the interpolated camera's "
                        L"frustum and projection from copies built before it.");
+        }
+    }
+    if (options.renderThreadPaletteCopies) {
+        std::wstring copiesError;
+        g_paletteCopiesVerify = options.renderThreadPaletteCopiesVerify;
+        if (!options.telemetry) {
+            log::Write(log::Level::error,
+                       L"Palette copies not installed: they need the runtime hooks.");
+        } else if (!InstallPaletteCopies(copiesError)) {
+            log::Write(log::Level::error, L"Palette copies not installed: " + copiesError);
+        } else {
+            log::Write(log::Level::info,
+                       L"Palette copies installed: interpolated GPU palettes are served "
+                       L"through cSubMeshEntity slot 33; bone matrices are restored when "
+                       L"slot 12 returns.");
         }
     }
     if (options.renderThread) {

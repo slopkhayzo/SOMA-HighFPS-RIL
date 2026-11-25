@@ -37,6 +37,8 @@ struct Options {
     bool renderThreadJobs = true;
     bool renderThreadCameraCopies = false;
     bool renderThreadCameraCopiesVerify = false;
+    bool renderThreadPaletteCopies = false;
+    bool renderThreadPaletteCopiesVerify = false;
 };
 
 [[nodiscard]] bool Initialize(const target::RuntimeMappings& mappings,

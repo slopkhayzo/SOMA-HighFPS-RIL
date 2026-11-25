@@ -53,6 +53,11 @@ struct Settings {
     // ... but render from the posed live camera and compare every getter
     // result with its copy (validation).
     bool renderThreadCameraCopiesVerify = false;
+    // Interpolated skinning palettes served through cSubMeshEntity slot 33
+    // instead of written into the mesh (Phase 5); verify writes both and
+    // compares.
+    bool renderThreadPaletteCopies = false;
+    bool renderThreadPaletteCopiesVerify = false;
 };
 
 struct LoadResult {
