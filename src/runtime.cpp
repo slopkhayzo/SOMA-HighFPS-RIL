@@ -229,6 +229,15 @@ std::atomic<std::uint64_t> g_cameraCaptureResets{0};
 std::atomic<std::uint64_t> g_cameraOverrides{0};
 // Phase 5 camera copies (see PrepareCameraCopies).
 bool g_cameraCopiesEnabled = false;
+// Stage 1 probe: RIL work on the render thread after the renderer setup
+// (the release point), where it would overlap the next tick.
+std::atomic<std::uint64_t> g_stageModelCalls[2]{};
+std::atomic<std::uint64_t> g_stageCaptures[2]{};
+std::atomic<std::uint64_t> g_stageMeshUpdates[2]{};
+void CountStage(std::atomic<std::uint64_t>* counters) noexcept {
+    if (!renderthread::OnRenderThread()) return;
+    counters[renderthread::PastSetup() ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+}
 bool g_cameraCopiesVerify = false;
 std::atomic<std::uint64_t> g_cameraVerifyMatches{0};
 std::atomic<std::uint64_t> g_cameraVerifyMismatches{0};
@@ -945,7 +954,7 @@ hands::Matrix* InterpolateWorldModel(
     switch (published) {
     case hands::PublishKind::appended:
     case hands::PublishKind::resetGeneration:
-        g_worldModelCaptures.fetch_add(1, std::memory_order_relaxed);
+        g_worldModelCaptures.fetch_add(1, std::memory_order_relaxed); CountStage(g_stageCaptures);
         if (articulated) {
             g_worldArticulatedCaptures.fetch_add(1,
                                                  std::memory_order_relaxed);
@@ -1306,7 +1315,7 @@ hands::Matrix* InterpolateAgentModel(
     switch (published) {
     case hands::PublishKind::appended:
     case hands::PublishKind::resetGeneration:
-        g_agentModelCaptures.fetch_add(1, std::memory_order_relaxed);
+        g_agentModelCaptures.fetch_add(1, std::memory_order_relaxed); CountStage(g_stageCaptures);
         break;
     case hands::PublishKind::resetSameTickMutation:
         g_agentModelSameTickMutation.fetch_add(1,
@@ -2015,7 +2024,7 @@ void CaptureAndApplyWorldPose(void* const mesh) noexcept {
         case pose::PublishKind::appended:
         case pose::PublishKind::unchanged:
         case pose::PublishKind::resetGeneration:
-            g_worldPoseCaptures.fetch_add(1, std::memory_order_relaxed);
+            g_worldPoseCaptures.fetch_add(1, std::memory_order_relaxed); CountStage(g_stageCaptures);
             break;
         default:
             g_worldPoseRejected.fetch_add(1, std::memory_order_relaxed);
@@ -2232,7 +2241,7 @@ void CaptureAndApplyAgentPose(void* const mesh) noexcept {
         case pose::PublishKind::appended:
         case pose::PublishKind::unchanged:
         case pose::PublishKind::resetGeneration:
-            g_agentPoseCaptures.fetch_add(1, std::memory_order_relaxed);
+            g_agentPoseCaptures.fetch_add(1, std::memory_order_relaxed); CountStage(g_stageCaptures);
             break;
         default:
             g_agentPoseRejected.fetch_add(1, std::memory_order_relaxed);
@@ -4291,6 +4300,13 @@ void ReportTelemetry(const bool force) {
                     << g_cameraVerifyMismatches.load(std::memory_order_relaxed);
         }
     }
+    if (renderthread::Installed()) {
+        message << L"; render thread before/after setup: modelCalls="
+                << g_stageModelCalls[0].load() << L"/" << g_stageModelCalls[1].load()
+                << L", captures=" << g_stageCaptures[0].load() << L"/"
+                << g_stageCaptures[1].load() << L", meshUpdates="
+                << g_stageMeshUpdates[0].load() << L"/" << g_stageMeshUpdates[1].load();
+    }
     if (g_paletteCopiesEnabled) {
         message << L"; palette copies published="
                 << g_paletteCopiesPublished.load(std::memory_order_relaxed)
@@ -4800,6 +4816,9 @@ void UpdaterRunMessageDetour(void* const self, const int message,
                              const float timeStep) {
     const bool active =
         g_telemetryActive.load(std::memory_order_relaxed);
+    // Overlap: the frame in flight finishes before OnDraw samples the clock,
+    // fills the GUI queues or hands the next frame over.
+    if (message == 2) renderthread::BeforeDraw();
     if (active && message == 2) {
         double alpha = 0.0;
         double wallTimeSeconds = 0.0;
@@ -4886,6 +4905,9 @@ void UpdaterRunMessageDetour(void* const self, const int message,
         g_lookTickSinceSample = true;
         if (g_presentationClock.has_value() &&
             g_engineMicroseconds != nullptr) {
+            // Overlap: the RIL's histories and serial change only while no
+            // frame reads them.
+            (void)renderthread::WaitForFrame();
             ++g_fixedSerial;
             const double wallTimeSeconds =
                 static_cast<double>(g_engineMicroseconds()) / 1'000'000.0;
@@ -4958,6 +4980,7 @@ void UpdateAttachmentDetour(void* const entity) {
 }
 
 void MeshUpdateGraphicsDetour(void* const mesh) {
+    CountStage(g_stageMeshUpdates);
     RestoreWorldPoseBeforeUpdate(mesh);
     RestoreAgentPoseBeforeUpdate(mesh);
     const bool restoreBeforeUpdate =
@@ -5020,6 +5043,7 @@ void LuxAgentOnUpdateDetour(void* const agent, const float timeStep) {
 
 hands::Matrix* SubMeshGetModelMatrixDetour(void* const subMesh,
                                            void* const frustum) {
+    CountStage(g_stageModelCalls);
     hands::Matrix* const original =
         g_originalSubMeshGetModelMatrix(subMesh, frustum);
     // This hook runs for every rendered submesh: one owner read, then O(1)
@@ -5099,7 +5123,8 @@ hands::Matrix* SubMeshGetModelMatrixDetour(void* const subMesh,
                 history->lastCapturedSerial = g_fixedSerial;
                 if (published == hands::PublishKind::appended ||
                     published == hands::PublishKind::unchanged) {
-                    g_handObjectCaptures.fetch_add(1,
+                    CountStage(g_stageCaptures);
+                g_handObjectCaptures.fetch_add(1,
                                                    std::memory_order_relaxed);
                 }
             }
@@ -6358,6 +6383,12 @@ bool Initialize(const target::RuntimeMappings& mappings,
         renderOptions.renderSpinMicroseconds = options.renderThreadRenderSpin;
         renderOptions.postRenderOnMain = options.renderThreadPostRenderOnMain;
         renderOptions.skipRenderScripts = options.renderThreadSkipRenderScripts;
+        renderOptions.overlap = options.renderThreadOverlap && g_cameraCopiesEnabled;
+        if (options.renderThreadOverlap && !g_cameraCopiesEnabled) {
+            log::Write(log::Level::error,
+                       L"Render thread overlap off: it needs [RenderThread] CameraCopies (the "
+                       L"live camera must not be written while the next tick runs).");
+        }
         if (!options.telemetry) {
             log::Write(log::Level::error,
                        L"Render thread not installed: it needs a smoothing feature "

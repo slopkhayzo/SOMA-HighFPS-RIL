@@ -72,6 +72,9 @@ struct Settings {
     // Deleting destructors of renderables and GPU resources wait for a frame
     // in flight (lifetime_guard.h); counts deletions per class.
     bool renderThreadLifetimeGuard = true;
+    // Stage 1: the next tick overlaps the frame's passes, flush and present
+    // (needs CameraCopies).
+    bool renderThreadOverlap = false;
     bool renderThreadSkipRenderScripts = true;
     bool renderThreadPaletteCopiesVerify = false;
 };

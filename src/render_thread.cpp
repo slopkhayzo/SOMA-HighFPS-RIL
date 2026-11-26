@@ -1,6 +1,7 @@
 #include "render_thread.h"
 
 #include "guard_thunks.h"
+#include "frame_trace.h"
 #include "logger.h"
 #include "pe_image.h"
 #include "rtti.h"
@@ -155,6 +156,16 @@ std::wstring GlString(unsigned name) {
     return Widen(reinterpret_cast<const char*>(g_gl.getString(name)));
 }
 
+// Overlap (Stage 1).
+bool g_overlap = false;
+std::atomic<std::uint64_t> g_released{0}; // highest scene ticket released
+std::uint64_t g_runningSceneTicket = 0;   // render thread
+std::uint64_t g_frameTicket = 0;          // main: the frame in flight's last request
+std::atomic<std::uint64_t> g_releasedFrames{0};
+std::atomic<std::uint64_t> g_frameWaits{0};
+std::atomic<std::uint64_t> g_frameWaitTicks{0};
+std::atomic<std::uint64_t> g_guiDeferred{0};
+
 // --- handing calls to the render thread -----------------------------------
 
 DWORD WINAPI RenderThread(void*) {
@@ -204,6 +215,29 @@ void WaitFor(std::uint64_t ticket) {
     }
 }
 
+// Main thread: waits until scene ticket `ticket` is released (or done).
+void WaitForRelease(std::uint64_t ticket) {
+    const std::uint64_t spinEnd = Now() + g_mainSpinTicks;
+    const auto ready = [ticket] {
+        return g_released.load(std::memory_order_acquire) >= ticket ||
+               g_completed.load(std::memory_order_acquire) >= ticket;
+    };
+    while (!ready()) {
+        if (Now() < spinEnd) {
+            _mm_pause();
+            continue;
+        }
+        g_mainSleeping.store(true, std::memory_order_seq_cst);
+        if (!ready() &&
+            MsgWaitForMultipleObjectsEx(1, &g_wakeMain, INFINITE, QS_SENDMESSAGE, 0) !=
+                WAIT_OBJECT_0) {
+            MSG message;
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        g_mainSleeping.store(false, std::memory_order_relaxed);
+    }
+}
+
 std::uint64_t Post(Work work, void* argument) {
     const std::uint64_t ticket = g_posted.load(std::memory_order_relaxed) + 1;
     if (ticket > kRequestRing) WaitFor(ticket - kRequestRing);
@@ -229,16 +263,42 @@ struct SceneCall {
     float frameTime;
     std::uint64_t flags;
     void* fence;
+    std::uint64_t ticket; // with Overlap: released at the end of setup
 };
 
+SceneCall g_sceneCallStorage{}; // Overlap: the frame in flight's scene call
+
+// Render thread: whether this frame's renderer setup has returned.
+bool g_pastSetup = false;
+using SetupFn = void (*)(void* renderer);
+SetupFn g_setup = nullptr;
+constexpr std::uintptr_t kSetupRva = 0x2832A0;
+
+void SetupDetour(void* renderer) {
+    g_setup(renderer);
+    if (g_renderThread == 0 || GetCurrentThreadId() != g_renderThread) return;
+    g_pastSetup = true;
+    if (g_runningSceneTicket != 0) {
+        // Release the main thread: the scene's culling and render lists are
+        // done; what follows reads them and the GPU.
+        g_released.store(g_runningSceneTicket, std::memory_order_seq_cst);
+        g_runningSceneTicket = 0;
+        g_releasedFrames.fetch_add(1, std::memory_order_relaxed);
+        if (g_mainSleeping.exchange(false, std::memory_order_seq_cst)) SetEvent(g_wakeMain);
+    }
+}
+
 void RunScene(void* argument) {
+    g_pastSetup = false;
     const auto& call = *static_cast<const SceneCall*>(argument);
+    g_runningSceneTicket = call.ticket;
     if (call.fence != nullptr) {
         g_gl.waitSync(call.fence, 0, kGlTimeoutIgnored);
         g_gl.deleteSync(call.fence);
     }
     const std::uint64_t begin = Now();
     g_sceneRender(call.scene, call.frameTime, call.flags);
+    g_runningSceneTicket = 0;
     Add(g_renderTicks, Now() - begin);
 }
 
@@ -503,7 +563,25 @@ void SceneRenderDetour(void* scene, float frameTime, std::uint64_t flags) {
         }
         g_ticked = false;
         if (g_beforeFrame != nullptr) g_beforeFrame();
-        SceneCall call{scene, frameTime, flags, fence};
+        if (g_overlap) {
+            // One frame in flight: the last one is done before this one starts.
+            if (g_completed.load(std::memory_order_acquire) < g_frameTicket) {
+                WaitFor(g_frameTicket);
+            }
+            const std::uint64_t begin = Now();
+            g_inHandoff = true;
+            g_sceneCallStorage = SceneCall{scene, frameTime, flags, fence, 0};
+            g_sceneCallStorage.ticket = g_posted.load(std::memory_order_relaxed) + 1;
+            const std::uint64_t ticket = Post(&RunScene, &g_sceneCallStorage);
+            g_frameTicket = ticket;
+            WaitForRelease(ticket);
+            g_inHandoff = false;
+            Add(g_calls, 1);
+            Add(g_waitTicks, Now() - begin);
+            Add(g_frames, 1);
+            return;
+        }
+        SceneCall call{scene, frameTime, flags, fence, 0};
         Handoff(&RunScene, &call);
         Add(g_frames, 1);
         return;
@@ -524,7 +602,15 @@ void RouteMethod(MethodFn method, void* object) {
         return;
     }
     const Mode mode = g_mode.load(std::memory_order_relaxed);
-    if (mode == Mode::render) {
+    if (mode == Mode::render && g_overlap) {
+        // Posted without waiting; one storage per method (flush, present),
+        // reused only once the frame is done (OnDraw waits for it).
+        static MethodCall storage[2]{};
+        MethodCall& call = storage[method == g_present ? 1 : 0];
+        call = MethodCall{method, object};
+        g_frameTicket = Post(&RunMethod, &call);
+        Add(g_calls, 1);
+    } else if (mode == Mode::render) {
         MethodCall call{method, object};
         Handoff(&RunMethod, &call);
     } else if (mode == Mode::serial) {
@@ -535,8 +621,28 @@ void RouteMethod(MethodFn method, void* object) {
     }
 }
 
-void PresentDetour(void* graphics) { RouteMethod(g_present, graphics); }
+void PresentDetour(void* graphics) {
+    if (OnMainThread()) frame_trace::FrameEnd();
+    RouteMethod(g_present, graphics);
+}
 void FlushDetour(void* graphics) { RouteMethod(g_flush, graphics); }
+
+// cGui's post-swap handler (updateable slot 1, 0x227860): clears the GUI
+// sets' draw queues, which the frame in flight may still be drawing.
+using GuiPostSwapFn = void (*)(void* gui);
+GuiPostSwapFn g_guiPostSwap = nullptr;
+void* g_pendingGui = nullptr;
+constexpr std::uintptr_t kGuiPostSwapRva = 0x227860;
+
+void GuiPostSwapDetour(void* gui) {
+    if (g_overlap && OnMainThread() &&
+        g_completed.load(std::memory_order_acquire) < g_frameTicket) {
+        g_pendingGui = gui;
+        g_guiDeferred.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_guiPostSwap(gui);
+}
 
 bool IsSimulationSlot(std::uint32_t slot) {
     for (const std::uint32_t simulation : kSimulationSlots) {
@@ -612,6 +718,37 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
         return false;
     }
     g_postRenderOnMain = options.postRenderOnMain;
+    g_overlap = options.overlap;
+    if (g_overlap) {
+        // mov [rsp+8],rbx; push rdi; sub rsp,20h; mov rax,[rcx+88h]
+        static constexpr std::uint8_t kGuiPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48,
+                                                        0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x88,
+                                                        0x00, 0x00, 0x00};
+        void* const gui = reinterpret_cast<void*>(
+            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + kGuiPostSwapRva);
+        if (std::memcmp(gui, kGuiPrologue, sizeof(kGuiPrologue)) != 0 ||
+            MH_CreateHook(gui, reinterpret_cast<void*>(&GuiPostSwapDetour),
+                          reinterpret_cast<void**>(&g_guiPostSwap)) != MH_OK) {
+            log::Write(log::Level::error,
+                       L"Render thread: cannot hook cGui's post-swap handler; frames stay serial");
+            g_overlap = false;
+        }
+    }
+    {
+        // push rdi; sub rsp,20h; mov rax,[rcx+438h]
+        static constexpr std::uint8_t kSetupPrologue[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20,
+                                                          0x48, 0x8B, 0x81, 0x38, 0x04, 0x00,
+                                                          0x00};
+        void* const setup = reinterpret_cast<void*>(
+            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + kSetupRva);
+        if (std::memcmp(setup, kSetupPrologue, sizeof(kSetupPrologue)) != 0 ||
+            MH_CreateHook(setup, reinterpret_cast<void*>(&SetupDetour),
+                          reinterpret_cast<void**>(&g_setup)) != MH_OK) {
+            log::Write(log::Level::error,
+                       L"Render thread: cannot hook the renderer setup (0x2832A0); no "
+                       L"release point");
+        }
+    }
     if (options.skipRenderScripts) {
         // mov [rsp+10h],rbx; push rdi; sub rsp,50h; cmp byte [rcx+40h],0
         static constexpr std::uint8_t kPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48,
@@ -669,7 +806,31 @@ void SetBeforeFrame(BeforeFrameFn callback) noexcept { g_beforeFrame = callback;
 
 void SetArmLifetimes(ArmFn arm) noexcept { g_armLifetimes = arm; }
 
-bool WaitForFrame() noexcept { return false; }
+bool WaitForFrame() noexcept {
+    if (!g_overlap || !OnMainThread() ||
+        g_completed.load(std::memory_order_acquire) >= g_frameTicket) {
+        return false;
+    }
+    const std::uint64_t begin = Now();
+    WaitFor(g_frameTicket);
+    g_frameWaits.fetch_add(1, std::memory_order_relaxed);
+    g_frameWaitTicks.fetch_add(Now() - begin, std::memory_order_relaxed);
+    return true;
+}
+
+void BeforeDraw() noexcept {
+    if (!g_installed || !OnMainThread()) return;
+    (void)WaitForFrame();
+    if (g_pendingGui != nullptr) {
+        void* const gui = g_pendingGui;
+        g_pendingGui = nullptr;
+        g_guiPostSwap(gui);
+    }
+}
+
+bool PastSetup() noexcept {
+    return g_renderThread != 0 && GetCurrentThreadId() == g_renderThread && g_pastSetup;
+}
 
 void SetMainThread() noexcept {
     if (!g_installed) return;
@@ -703,6 +864,7 @@ void Stop() noexcept {
     if (!g_installed || !OnMainThread()) return;
     const Mode mode = g_mode.load(std::memory_order_relaxed);
     if (mode == Mode::stopped) return;
+    BeforeDraw();
     if (mode == Mode::render) LeaveRender();
     g_mode.store(Mode::stopped, std::memory_order_relaxed);
     g_guards.State().armed = 0;
@@ -712,7 +874,9 @@ void Stop() noexcept {
                  L"Render thread stopped: %llu frames handed over, %llu serial, %llu context moves "
                  L"to it and %llu back, %llu guarded calls, %llu fences; waiting %.1f ms, "
                  L"rendering %.1f ms, switching %.1f ms; PostRender on the main thread %llu, "
-                 L"OnRenderSolid scripts skipped %llu of %llu (first caller thread %lu, render thread %lu)",
+                 L"OnRenderSolid scripts skipped %llu of %llu (first caller thread %lu, render thread %lu); "
+                 L"overlap: %llu frames released at setup end, %llu frame waits (%.1f ms), "
+                 L"%llu GUI clears deferred",
                  static_cast<unsigned long long>(stats.frames),
                  static_cast<unsigned long long>(stats.serialFrames),
                  static_cast<unsigned long long>(stats.toRender),
@@ -723,7 +887,10 @@ void Stop() noexcept {
                  static_cast<unsigned long long>(stats.scriptsSkipped),
                  static_cast<unsigned long long>(g_scriptsCalls.load()),
                  static_cast<unsigned long>(g_scriptsFirstThread.load()),
-                 static_cast<unsigned long>(g_renderThread));
+                 static_cast<unsigned long>(g_renderThread),
+                 static_cast<unsigned long long>(stats.released),
+                 static_cast<unsigned long long>(stats.frameWaits), stats.frameWaitMs,
+                 static_cast<unsigned long long>(stats.guiDeferred));
     log::Write(log::Level::info, text);
 }
 
@@ -739,6 +906,11 @@ Stats Read() noexcept {
     stats.fences = g_fences.load(std::memory_order_relaxed);
     stats.postRenderMain = g_postRenderMain.load(std::memory_order_relaxed);
     stats.scriptsSkipped = g_scriptsSkipped.load(std::memory_order_relaxed);
+    stats.released = g_releasedFrames.load(std::memory_order_relaxed);
+    stats.frameWaits = g_frameWaits.load(std::memory_order_relaxed);
+    stats.frameWaitMs =
+        static_cast<double>(g_frameWaitTicks.load(std::memory_order_relaxed)) / g_ticksPerMs;
+    stats.guiDeferred = g_guiDeferred.load(std::memory_order_relaxed);
     const double perMs = g_ticksPerMs > 0.0 ? g_ticksPerMs : 1.0;
     stats.waitMs = static_cast<double>(g_waitTicks.load(std::memory_order_relaxed)) / perMs;
     stats.renderMs = static_cast<double>(g_renderTicks.load(std::memory_order_relaxed)) / perMs;

@@ -4,6 +4,8 @@
 
 #include <Windows.h>
 
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <memory>
 #include <new>
@@ -36,6 +38,21 @@ std::int64_t g_origin = 0;
 std::int64_t g_messageStart[kMessages]{};
 std::int64_t g_drawEnd = 0;
 std::int64_t g_swapStart = 0;
+
+// Frames closed by FrameEnd (main thread) and not yet swapped: single
+// producer, single consumer.
+struct Closed {
+    Record record{};
+    std::int64_t drawEnd = 0;
+};
+constexpr std::size_t kClosed = 8;
+std::array<Closed, kClosed> g_closed{};
+std::atomic<std::uint64_t> g_closedHead{0}; // next to write
+std::atomic<std::uint64_t> g_closedTail{0}; // next to swap
+// The swap side's frame (from the ring, or the main thread's g_current
+// when nothing was closed: no render thread).
+Record* g_swapping = nullptr;
+std::int64_t g_swappingDrawEnd = 0;
 
 std::int64_t Now() noexcept {
     LARGE_INTEGER counter{};
@@ -83,25 +100,55 @@ void Shown(std::uint64_t olderSerial, double alpha, bool valid) noexcept {
     g_current.shownTicks = valid ? static_cast<double>(olderSerial) + alpha : -1.0;
 }
 
-void SwapBegin() noexcept {
+void FrameEnd() noexcept {
     if (!g_enabled) return;
-    g_swapStart = Now();
-    g_current.drawEndToSwapUs = g_drawEnd != 0 ? Us(g_swapStart - g_drawEnd) : 0.0F;
-}
-
-void SwapEnd(std::int32_t sessionTick) noexcept {
-    if (!g_enabled) return;
-    const std::int64_t now = Now();
-    g_current.swapUs = g_swapStart != 0 ? Us(now - g_swapStart) : 0.0F;
-    g_current.swapEndUs = static_cast<double>(now - g_origin) / g_frequencyPerUs;
-    g_current.sessionTick = sessionTick;
-    if (g_count < kCapacity) {
-        g_records[g_count++] = g_current;
+    const std::uint64_t head = g_closedHead.load(std::memory_order_relaxed);
+    if (head - g_closedTail.load(std::memory_order_acquire) >= kClosed) {
+        ++g_dropped; // the swap side is far behind: drop this frame's record
     } else {
-        ++g_dropped;
+        g_closed[head % kClosed].record = g_current;
+        g_closed[head % kClosed].drawEnd = g_drawEnd;
+        g_closedHead.store(head + 1, std::memory_order_release);
     }
     g_current = Record{};
     g_drawEnd = 0;
+}
+
+void SwapBegin() noexcept {
+    if (!g_enabled) return;
+    g_swapStart = Now();
+    const std::uint64_t tail = g_closedTail.load(std::memory_order_relaxed);
+    if (tail != g_closedHead.load(std::memory_order_acquire)) {
+        g_swapping = &g_closed[tail % kClosed].record;
+        g_swappingDrawEnd = g_closed[tail % kClosed].drawEnd;
+    } else {
+        g_swapping = &g_current;
+        g_swappingDrawEnd = g_drawEnd;
+    }
+    g_swapping->drawEndToSwapUs =
+        g_swappingDrawEnd != 0 ? Us(g_swapStart - g_swappingDrawEnd) : 0.0F;
+}
+
+void SwapEnd(std::int32_t sessionTick) noexcept {
+    if (!g_enabled || g_swapping == nullptr) return;
+    const std::int64_t now = Now();
+    Record& record = *g_swapping;
+    record.swapUs = g_swapStart != 0 ? Us(now - g_swapStart) : 0.0F;
+    record.swapEndUs = static_cast<double>(now - g_origin) / g_frequencyPerUs;
+    record.sessionTick = sessionTick;
+    if (g_count < kCapacity) {
+        g_records[g_count++] = record;
+    } else {
+        ++g_dropped;
+    }
+    if (g_swapping == &g_current) {
+        g_current = Record{};
+        g_drawEnd = 0;
+    } else {
+        g_closedTail.store(g_closedTail.load(std::memory_order_relaxed) + 1,
+                           std::memory_order_release);
+    }
+    g_swapping = nullptr;
     g_swapStart = 0;
 }
 

@@ -36,6 +36,11 @@ struct Options {
     // 0x1AAB50) is skipped on the render thread: every shipped body is
     // debug drawing or returns at once, and scripts stay off that thread.
     bool skipRenderScripts = true;
+    // Stage 1 (plan, Phase 7): cScene::Render returns to the main thread at
+    // the end of the renderer's setup (0x2832A0), and the flush and present
+    // are posted without waiting, so the next tick overlaps the frame's
+    // passes, flush and present. One frame in flight.
+    bool overlap = false;
 };
 
 enum class Mode : std::uint8_t {
@@ -56,6 +61,10 @@ struct Stats {
     std::uint64_t fences = 0;       // upload fences
     std::uint64_t postRenderMain = 0;  // PostRender run on the main thread in render mode
     std::uint64_t scriptsSkipped = 0;  // OnRenderSolid module calls skipped
+    std::uint64_t released = 0;        // frames released at the end of setup
+    std::uint64_t frameWaits = 0;      // WaitForFrame calls that waited
+    double frameWaitMs = 0.0;
+    std::uint64_t guiDeferred = 0;     // cGui post-swap handlers deferred
     double waitMs = 0.0;            // main: waiting for handed-over calls
     double renderMs = 0.0;          // render thread: cScene::Render
     double switchMs = 0.0;          // context moves, both ways
@@ -72,6 +81,10 @@ struct Stats {
 void SetMainThread() noexcept;
 // True on the render thread.
 [[nodiscard]] bool OnRenderThread() noexcept;
+// True on the render thread once the frame's renderer setup (culling,
+// render-list compile, lights, shadows: 0x2832A0) has returned: the
+// Stage 1 release point. False on every other thread.
+[[nodiscard]] bool PastSetup() noexcept;
 // Main thread, right before cScene::Render is handed over (render mode only):
 // what the frame needs from game state that the render thread must not touch
 // (the interpolated camera's frustum, Phase 5).
@@ -82,10 +95,14 @@ void OnTick() noexcept;
 // Main thread: runs the PostRender updater message (handed over in render mode).
 using DispatchFn = void (*)(void* updater, int message, float step);
 void PostRender(DispatchFn original, void* updater, int message, float step);
-// Main thread, inside a guarded deletion (lifetime_guard.h): waits until no
-// frame that may still reference the object is in flight. Frames are serial
-// for now: the main thread never runs while one is, so this never waits.
+// Main thread: waits until no frame is in flight (with Overlap; at once
+// otherwise). True if it had to wait. The lifetime guard calls it inside
+// guarded deletions; the runtime before the tick's RIL commits.
 [[nodiscard]] bool WaitForFrame() noexcept;
+// Main thread, at the start of OnDraw (updater message 2): waits for the
+// frame in flight, then runs cGui's deferred post-swap handler (the GUI
+// queues the last frame drew are cleared before OnDraw fills them again).
+void BeforeDraw() noexcept;
 // Main thread: the lifetime guard is armed while the render thread holds
 // the context.
 using ArmFn = void (*)(bool armed);
