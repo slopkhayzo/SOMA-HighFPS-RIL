@@ -66,6 +66,13 @@ struct Settings {
     // Simulation-side "drawn in the current render frame" checks accept the
     // previous frame too (needed once culling overlaps the tick).
     bool renderThreadVisibilityPatch = false;
+    // PostRender on the main thread; the modules' OnRenderSolid scripts
+    // skipped on the render thread (Phase 6).
+    bool renderThreadPostRenderOnMain = true;
+    // Deleting destructors of renderables and GPU resources wait for a frame
+    // in flight (lifetime_guard.h); counts deletions per class.
+    bool renderThreadLifetimeGuard = true;
+    bool renderThreadSkipRenderScripts = true;
     bool renderThreadPaletteCopiesVerify = false;
 };
 

@@ -41,6 +41,9 @@ struct Options {
     bool renderThreadCameraCopiesVerify = false;
     bool renderThreadPaletteCopies = false;
     bool renderThreadVisibilityPatch = false;
+    bool renderThreadPostRenderOnMain = true;
+    bool renderThreadLifetimeGuard = true;
+    bool renderThreadSkipRenderScripts = true;
     bool renderThreadPaletteCopiesVerify = false;
 };
 

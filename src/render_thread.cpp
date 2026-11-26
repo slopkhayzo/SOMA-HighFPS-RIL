@@ -85,6 +85,7 @@ bool g_inHandoff = false;
 bool g_reportedNestedGuard = false;
 bool g_ticked = false;
 BeforeFrameFn g_beforeFrame = nullptr;
+ArmFn g_armLifetimes = nullptr;
 
 // Requests run on the render thread in posting order; a handoff waits for it.
 using Work = void (*)(void* argument);
@@ -108,6 +109,26 @@ std::atomic<std::uint64_t> g_toRender{0};
 std::atomic<std::uint64_t> g_toMain{0};
 std::atomic<std::uint64_t> g_guarded{0};
 std::atomic<std::uint64_t> g_fences{0};
+std::atomic<std::uint64_t> g_postRenderMain{0};
+std::atomic<std::uint64_t> g_scriptsSkipped{0};
+bool g_postRenderOnMain = true;
+using ModuleRenderFn = void (*)(void* module, void* functions);
+ModuleRenderFn g_moduleRenderSolid = nullptr;
+constexpr std::uintptr_t kModuleRenderSolidRva = 0x1AAB50;
+
+std::atomic<std::uint64_t> g_scriptsCalls{0};
+std::atomic<DWORD> g_scriptsFirstThread{0};
+
+void ModuleRenderSolidDetour(void* module, void* functions) {
+    g_scriptsCalls.fetch_add(1, std::memory_order_relaxed);
+    DWORD expected = 0;
+    g_scriptsFirstThread.compare_exchange_strong(expected, GetCurrentThreadId());
+    if (g_renderThread != 0 && GetCurrentThreadId() == g_renderThread) {
+        g_scriptsSkipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_moduleRenderSolid(module, functions);
+}
 std::atomic<std::uint64_t> g_waitTicks{0};
 std::atomic<std::uint64_t> g_renderTicks{0};
 std::atomic<std::uint64_t> g_switchTicks{0};
@@ -326,6 +347,7 @@ bool Begin() {
     g_dirty = true;
     g_cleanFrames = 0;
     g_mode.store(Mode::serial, std::memory_order_relaxed);
+    if (g_armLifetimes != nullptr) g_armLifetimes(false);
     g_guards.State().armed = 1;
     return true;
 }
@@ -379,6 +401,7 @@ bool EnterRender() {
         return false;
     }
     g_mode.store(Mode::render, std::memory_order_relaxed);
+    if (g_armLifetimes != nullptr) g_armLifetimes(true);
     const std::uint64_t ticks = Now() - begin;
     Add(g_switchTicks, ticks);
     Add(g_toRender, 1);
@@ -397,6 +420,7 @@ void LeaveRender() {
                        Widen(release.ok ? g_sdl.getError() : release.error.c_str()));
     }
     g_mode.store(Mode::serial, std::memory_order_relaxed);
+    if (g_armLifetimes != nullptr) g_armLifetimes(false);
     g_dirty = true;
     g_cleanFrames = 0;
     const std::uint64_t ticks = Now() - begin;
@@ -587,6 +611,21 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
         error = L"MH_CreateHook(cScene::Render) failed";
         return false;
     }
+    g_postRenderOnMain = options.postRenderOnMain;
+    if (options.skipRenderScripts) {
+        // mov [rsp+10h],rbx; push rdi; sub rsp,50h; cmp byte [rcx+40h],0
+        static constexpr std::uint8_t kPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48,
+                                                     0x83, 0xEC, 0x50, 0x80, 0x79, 0x40, 0x00};
+        void* const target = reinterpret_cast<void*>(
+            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + kModuleRenderSolidRva);
+        if (std::memcmp(target, kPrologue, sizeof(kPrologue)) != 0 ||
+            MH_CreateHook(target, reinterpret_cast<void*>(&ModuleRenderSolidDetour),
+                          reinterpret_cast<void**>(&g_moduleRenderSolid)) != MH_OK) {
+            log::Write(log::Level::error,
+                       L"Render thread: cannot hook the modules' OnRenderSolid loop; scripts "
+                       L"keep running in the render");
+        }
+    }
 
     auto** slots = reinterpret_cast<void**>(graphics->address);
     g_present = reinterpret_cast<MethodFn>(slots[kPresentSlot]);
@@ -628,6 +667,10 @@ bool OnRenderThread() noexcept {
 
 void SetBeforeFrame(BeforeFrameFn callback) noexcept { g_beforeFrame = callback; }
 
+void SetArmLifetimes(ArmFn arm) noexcept { g_armLifetimes = arm; }
+
+bool WaitForFrame() noexcept { return false; }
+
 void SetMainThread() noexcept {
     if (!g_installed) return;
     g_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -642,7 +685,10 @@ void PostRender(DispatchFn original, void* updater, int message, float step) {
         return;
     }
     const Mode mode = g_mode.load(std::memory_order_relaxed);
-    if (mode == Mode::render) {
+    if (mode == Mode::render && g_postRenderOnMain) {
+        g_postRenderMain.fetch_add(1, std::memory_order_relaxed);
+        original(updater, message, step);
+    } else if (mode == Mode::render) {
         DispatchCall call{original, updater, message, step};
         Handoff(&RunDispatch, &call);
     } else if (mode == Mode::serial) {
@@ -661,18 +707,23 @@ void Stop() noexcept {
     g_mode.store(Mode::stopped, std::memory_order_relaxed);
     g_guards.State().armed = 0;
     const Stats stats = Read();
-    wchar_t text[256]{};
+    wchar_t text[640]{};
     _snwprintf_s(text, _countof(text), _TRUNCATE,
                  L"Render thread stopped: %llu frames handed over, %llu serial, %llu context moves "
                  L"to it and %llu back, %llu guarded calls, %llu fences; waiting %.1f ms, "
-                 L"rendering %.1f ms, switching %.1f ms",
+                 L"rendering %.1f ms, switching %.1f ms; PostRender on the main thread %llu, "
+                 L"OnRenderSolid scripts skipped %llu of %llu (first caller thread %lu, render thread %lu)",
                  static_cast<unsigned long long>(stats.frames),
                  static_cast<unsigned long long>(stats.serialFrames),
                  static_cast<unsigned long long>(stats.toRender),
                  static_cast<unsigned long long>(stats.toMain),
                  static_cast<unsigned long long>(stats.guarded),
                  static_cast<unsigned long long>(stats.fences), stats.waitMs, stats.renderMs,
-                 stats.switchMs);
+                 stats.switchMs, static_cast<unsigned long long>(stats.postRenderMain),
+                 static_cast<unsigned long long>(stats.scriptsSkipped),
+                 static_cast<unsigned long long>(g_scriptsCalls.load()),
+                 static_cast<unsigned long>(g_scriptsFirstThread.load()),
+                 static_cast<unsigned long>(g_renderThread));
     log::Write(log::Level::info, text);
 }
 
@@ -686,6 +737,8 @@ Stats Read() noexcept {
     stats.toMain = g_toMain.load(std::memory_order_relaxed);
     stats.guarded = g_guarded.load(std::memory_order_relaxed);
     stats.fences = g_fences.load(std::memory_order_relaxed);
+    stats.postRenderMain = g_postRenderMain.load(std::memory_order_relaxed);
+    stats.scriptsSkipped = g_scriptsSkipped.load(std::memory_order_relaxed);
     const double perMs = g_ticksPerMs > 0.0 ? g_ticksPerMs : 1.0;
     stats.waitMs = static_cast<double>(g_waitTicks.load(std::memory_order_relaxed)) / perMs;
     stats.renderMs = static_cast<double>(g_renderTicks.load(std::memory_order_relaxed)) / perMs;

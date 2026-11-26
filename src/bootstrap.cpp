@@ -308,6 +308,9 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
             loaded.settings.renderThreadCameraCopiesVerify;
         options.renderThreadPaletteCopies = loaded.settings.renderThreadPaletteCopies;
         options.renderThreadVisibilityPatch = loaded.settings.renderThreadVisibilityPatch;
+        options.renderThreadPostRenderOnMain = loaded.settings.renderThreadPostRenderOnMain;
+        options.renderThreadLifetimeGuard = loaded.settings.renderThreadLifetimeGuard;
+        options.renderThreadSkipRenderScripts = loaded.settings.renderThreadSkipRenderScripts;
         options.renderThreadPaletteCopiesVerify =
             loaded.settings.renderThreadPaletteCopiesVerify;
         if (!runtimeMappings.ok ||

@@ -1,9 +1,12 @@
 #include "time_probe.h"
 
+#include "census.h"
 #include "logger.h"
+#include "phases.h"
 #include "render_thread.h"
 
 #include <Windows.h>
+#include <intrin.h>
 #include <MinHook.h>
 
 #include <array>
@@ -23,6 +26,9 @@ struct Slot {
     // [0] main thread, [1] render thread, [2] other
     std::array<std::atomic<std::uint64_t>, 3> calls{};
     std::array<std::atomic<std::uint64_t>, 3> ticks{};
+    // calls by the main thread's frame phase (phases.h)
+    std::array<std::atomic<std::uint64_t>, kPhaseCount> phases{};
+    std::array<std::atomic<std::uintptr_t>, 3> caller{}; // last return address
 };
 
 std::array<Slot, kMaximum> g_slots{};
@@ -38,13 +44,17 @@ std::uint64_t Now() noexcept {
 
 template <std::size_t Index>
 void* Detour(void* a0, void* a1, void* a2, void* a3) {
+    const auto returnAddress = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     const std::uint64_t begin = Now();
     void* const result = g_slots[Index].original(a0, a1, a2, a3);
     const std::uint64_t elapsed = Now() - begin;
     const DWORD self = GetCurrentThreadId();
     const std::size_t kind = self == renderthread::ThreadId() ? 1 : self == g_mainThread ? 0 : 2;
     g_slots[Index].calls[kind].fetch_add(1, std::memory_order_relaxed);
+    g_slots[Index].caller[kind].store(returnAddress, std::memory_order_relaxed);
     g_slots[Index].ticks[kind].fetch_add(elapsed, std::memory_order_relaxed);
+    const std::uint8_t phase = *census::PhaseSink();
+    if (phase < kPhaseCount) g_slots[Index].phases[phase].fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 
@@ -92,12 +102,29 @@ void Report() noexcept {
             wchar_t text[200]{};
             _snwprintf_s(text, _countof(text), _TRUNCATE,
                          L"Time probe: Soma.exe+0x%llX on %hs: %llu calls, %.1f ms, %.4f ms per "
-                         L"call",
+                         L"call, last called from +0x%llX",
                          static_cast<unsigned long long>(g_slots[index].rva), kKinds[kind],
                          static_cast<unsigned long long>(calls), ms,
-                         ms / static_cast<double>(calls));
+                         ms / static_cast<double>(calls),
+                         static_cast<unsigned long long>(
+                             g_slots[index].caller[kind].load() -
+                             reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))));
             log::Write(log::Level::info, text);
         }
+        wchar_t phases[256]{};
+        int used = _snwprintf_s(phases, _countof(phases), _TRUNCATE,
+                                L"Time probe: Soma.exe+0x%llX calls by phase:",
+                                static_cast<unsigned long long>(g_slots[index].rva));
+        for (int phase = 0; phase < kPhaseCount && used > 0; ++phase) {
+            const std::uint64_t calls = g_slots[index].phases[phase].load();
+            if (calls == 0) continue;
+            const int added = _snwprintf_s(phases + used, _countof(phases) - used, _TRUNCATE,
+                                           L" %hs %llu", PhaseName(phase),
+                                           static_cast<unsigned long long>(calls));
+            if (added < 0) break;
+            used += added;
+        }
+        log::Write(log::Level::info, phases);
     }
 }
 

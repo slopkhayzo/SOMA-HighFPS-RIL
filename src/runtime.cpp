@@ -13,6 +13,7 @@
 #include "phases.h"
 #include "presentation_clock.h"
 #include "data_watch.h"
+#include "lifetime_guard.h"
 #include "render_jobs.h"
 #include "time_probe.h"
 #include "visibility_patch.h"
@@ -5756,6 +5757,19 @@ void ReportHandsTelemetry() {
 void FinishTelemetry() {
     // The context comes back to the main thread for the engine's shutdown.
     renderthread::Stop();
+    {
+        const lifetimes::Stats stats = lifetimes::Read();
+        if (stats.vtables != 0) {
+            std::wostringstream line;
+            line << L"Lifetime guard: " << stats.deletions << L" main-thread deletions while "
+                 << L"armed, " << stats.waits << L" waited;";
+            for (const lifetimes::ClassCount& entry : lifetimes::ReadClasses()) {
+                line << L" " << std::wstring(entry.name.begin(), entry.name.end()) << L" "
+                     << entry.deletions;
+            }
+            log::Write(log::Level::info, line.str());
+        }
+    }
     datawatch::Report();
     timeprobe::Report();
     if (const renderjobs::Stats jobs = renderjobs::Read(); jobs.created) {
@@ -5785,6 +5799,7 @@ void FinishTelemetry() {
 
 void EngineRunDetour(void* const self) {
     renderthread::SetMainThread();
+    lifetimes::SetMainThread();
     datawatch::SetMainThread();
     timeprobe::SetMainThread();
     renderjobs::SetEngine(self);
@@ -6341,6 +6356,8 @@ bool Initialize(const target::RuntimeMappings& mappings,
         renderthread::Options renderOptions{};
         renderOptions.mainSpinMicroseconds = options.renderThreadMainSpin;
         renderOptions.renderSpinMicroseconds = options.renderThreadRenderSpin;
+        renderOptions.postRenderOnMain = options.renderThreadPostRenderOnMain;
+        renderOptions.skipRenderScripts = options.renderThreadSkipRenderScripts;
         if (!options.telemetry) {
             log::Write(log::Level::error,
                        L"Render thread not installed: it needs a smoothing feature "
@@ -6349,6 +6366,18 @@ bool Initialize(const target::RuntimeMappings& mappings,
             log::Write(log::Level::error, L"Render thread not installed: " + renderError);
         } else {
             if (g_cameraCopiesEnabled) renderthread::SetBeforeFrame(&PrepareCameraCopies);
+            pe::Image lifetimeImage{};
+            std::wstring lifetimeError;
+            if (options.renderThreadLifetimeGuard &&
+                (!pe::Load(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)),
+                           lifetimeImage) ||
+                 !lifetimes::Install(lifetimeImage, 0, &renderthread::WaitForFrame,
+                                     lifetimeError))) {
+                log::Write(log::Level::error,
+                           L"Lifetime guard not installed: " + lifetimeError);
+            } else if (options.renderThreadLifetimeGuard) {
+                renderthread::SetArmLifetimes(&lifetimes::Arm);
+            }
             if (options.renderThreadJobs && !renderjobs::Install(renderError)) {
                 log::Write(log::Level::error,
                            L"Render jobs not installed (the render thread shares the "

@@ -213,6 +213,12 @@ LoadResult Load(const std::wstring& path) {
                   settings.renderThreadCameraCopies, result.error) ||
         !ReadBool(path, L"RenderThread", L"CameraCopiesVerify", false,
                   settings.renderThreadCameraCopiesVerify, result.error) ||
+        !ReadBool(path, L"RenderThread", L"LifetimeGuard", true,
+                  settings.renderThreadLifetimeGuard, result.error) ||
+        !ReadBool(path, L"RenderThread", L"PostRenderOnMain", true,
+                  settings.renderThreadPostRenderOnMain, result.error) ||
+        !ReadBool(path, L"RenderThread", L"SkipRenderScripts", true,
+                  settings.renderThreadSkipRenderScripts, result.error) ||
         !ReadBool(path, L"RenderThread", L"VisibilityPatch", false,
                   settings.renderThreadVisibilityPatch, result.error) ||
         !ReadBool(path, L"RenderThread", L"PaletteCopies", false,

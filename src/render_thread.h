@@ -28,6 +28,14 @@ namespace soma::renderthread {
 struct Options {
     double mainSpinMicroseconds = 50.0;   // spin before sleeping, each side
     double renderSpinMicroseconds = 50.0;
+    // PostRender (updater message 3) runs on the main thread: it is game
+    // code (script modules, GUI and input bookkeeping) and made no GL call
+    // in the census; one that does trips the guards (serial fallback).
+    bool postRenderOnMain = true;
+    // The user modules' OnRenderSolid script loop (cLuxUserModule slot 31,
+    // 0x1AAB50) is skipped on the render thread: every shipped body is
+    // debug drawing or returns at once, and scripts stay off that thread.
+    bool skipRenderScripts = true;
 };
 
 enum class Mode : std::uint8_t {
@@ -46,6 +54,8 @@ struct Stats {
     std::uint64_t toMain = 0;       // ... back to the main thread
     std::uint64_t guarded = 0;      // main-thread calls caught by a guard
     std::uint64_t fences = 0;       // upload fences
+    std::uint64_t postRenderMain = 0;  // PostRender run on the main thread in render mode
+    std::uint64_t scriptsSkipped = 0;  // OnRenderSolid module calls skipped
     double waitMs = 0.0;            // main: waiting for handed-over calls
     double renderMs = 0.0;          // render thread: cScene::Render
     double switchMs = 0.0;          // context moves, both ways
@@ -72,6 +82,14 @@ void OnTick() noexcept;
 // Main thread: runs the PostRender updater message (handed over in render mode).
 using DispatchFn = void (*)(void* updater, int message, float step);
 void PostRender(DispatchFn original, void* updater, int message, float step);
+// Main thread, inside a guarded deletion (lifetime_guard.h): waits until no
+// frame that may still reference the object is in flight. Frames are serial
+// for now: the main thread never runs while one is, so this never waits.
+[[nodiscard]] bool WaitForFrame() noexcept;
+// Main thread: the lifetime guard is armed while the render thread holds
+// the context.
+using ArmFn = void (*)(bool armed);
+void SetArmLifetimes(ArmFn arm) noexcept;
 // Main thread, at cEngine::Run exit: the context goes back for good.
 void Stop() noexcept;
 [[nodiscard]] Stats Read() noexcept;
