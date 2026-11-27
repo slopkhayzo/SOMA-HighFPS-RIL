@@ -44,6 +44,7 @@ struct Options {
     bool renderThreadPostRenderOnMain = true;
     bool renderThreadLifetimeGuard = true;
     bool renderThreadOverlap = false;
+    bool renderThreadOverlapCulling = false;
     bool renderThreadSkipRenderScripts = true;
     bool renderThreadPaletteCopiesVerify = false;
 };

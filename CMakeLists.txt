@@ -79,6 +79,7 @@ add_library(SomaFpsFix MODULE
     src/pe_image.cpp
     src/render_jobs.cpp
     src/data_watch.cpp
+    src/container_guard.cpp
     src/lifetime_guard.cpp
     src/time_probe.cpp
     src/visibility_patch.cpp
@@ -236,6 +237,7 @@ if(BUILD_TESTING)
         src/pe_image.cpp
         src/render_jobs.cpp
         src/data_watch.cpp
+        src/container_guard.cpp
         src/lifetime_guard.cpp
         src/time_probe.cpp
         src/visibility_patch.cpp

@@ -75,6 +75,9 @@ struct Settings {
     // Stage 1: the next tick overlaps the frame's passes, flush and present
     // (needs CameraCopies).
     bool renderThreadOverlap = false;
+    // Stage 1b: culling and setup overlap the next tick too (needs Overlap,
+    // PaletteCopies, LifetimeGuard; turns on VisibilityPatch).
+    bool renderThreadOverlapCulling = false;
     bool renderThreadSkipRenderScripts = true;
     bool renderThreadPaletteCopiesVerify = false;
 };

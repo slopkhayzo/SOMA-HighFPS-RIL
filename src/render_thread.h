@@ -41,6 +41,11 @@ struct Options {
     // are posted without waiting, so the next tick overlaps the frame's
     // passes, flush and present. One frame in flight.
     bool overlap = false;
+    // Stage 1b: with overlap, release the main thread right after the
+    // container manager's per-frame update (culling and setup overlap the
+    // next tick too); the container guard holds the tick's container
+    // changes until setup has ended.
+    bool overlapCulling = false;
 };
 
 enum class Mode : std::uint8_t {
@@ -85,6 +90,20 @@ void SetMainThread() noexcept;
 // render-list compile, lights, shadows: 0x2832A0) has returned: the
 // Stage 1 release point. False on every other thread.
 [[nodiscard]] bool PastSetup() noexcept;
+// True on the render thread while the main thread already runs again (after
+// the frame's release): RIL captures must not read live state then.
+[[nodiscard]] bool Released() noexcept;
+// Render thread, at the release point, while the main thread still waits
+// (Stage 1b): the RIL captures what it would otherwise capture during setup.
+using BeforeReleaseFn = void (*)();
+void SetBeforeRelease(BeforeReleaseFn callback) noexcept;
+// Container guard hooks (Stage 1b).
+// Main thread: a released frame's culling or setup still runs.
+[[nodiscard]] bool CullingWindowOpen() noexcept;
+// Main thread: blocks until that window has closed.
+void WaitCullingWindow() noexcept;
+// Render thread: the frame's container update has run (the release point).
+void ContainersUpdated() noexcept;
 // Main thread, right before cScene::Render is handed over (render mode only):
 // what the frame needs from game state that the render thread must not touch
 // (the interpolated camera's frustum, Phase 5).

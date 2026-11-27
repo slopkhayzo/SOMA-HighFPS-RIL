@@ -14,6 +14,7 @@
 #include "presentation_clock.h"
 #include "data_watch.h"
 #include "lifetime_guard.h"
+#include "container_guard.h"
 #include "render_jobs.h"
 #include "time_probe.h"
 #include "visibility_patch.h"
@@ -229,6 +230,15 @@ std::atomic<std::uint64_t> g_cameraCaptureResets{0};
 std::atomic<std::uint64_t> g_cameraOverrides{0};
 // Phase 5 camera copies (see PrepareCameraCopies).
 bool g_cameraCopiesEnabled = false;
+// Stage 1b: captures the render thread skipped inside a released frame (they
+// should all have happened in PreReleaseCaptures), and the pass's own flag.
+std::atomic<std::uint64_t> g_windowCaptureMisses{0};
+std::atomic<std::uint64_t> g_preReleasePasses{0};
+std::atomic<std::uint64_t> g_preReleaseModels{0};
+std::atomic<std::uint64_t> g_preReleasePoses{0};
+std::atomic<std::uint64_t> g_deletionsSeen{0};
+bool g_captureOnlyPass = false;
+bool g_overlapCullingActive = false;
 // Stage 1 probe: RIL work on the render thread after the renderer setup
 // (the release point), where it would overlap the next tick.
 std::atomic<std::uint64_t> g_stageModelCalls[2]{};
@@ -949,8 +959,13 @@ hands::Matrix* InterpolateWorldModel(
     if (slot == nullptr) return original;
     const std::uintptr_t prop =
         registry.prop.load(std::memory_order_acquire);
-    const hands::PublishKind published = slot->track.Capture(
-        prop, g_fixedSerial, g_presentationClock->Generation(), *original);
+    // Inside a released frame (Stage 1b) the live matrix may already be the
+    // next tick's: capture only before the release (PreReleaseCaptures).
+    const hands::PublishKind published =
+        renderthread::Released()
+            ? hands::PublishKind::unchanged
+            : slot->track.Capture(prop, g_fixedSerial, g_presentationClock->Generation(),
+                                  *original);
     switch (published) {
     case hands::PublishKind::appended:
     case hands::PublishKind::resetGeneration:
@@ -1310,8 +1325,11 @@ hands::Matrix* InterpolateAgentModel(
     if (slot == nullptr) return original;
     const std::uintptr_t agent =
         registry.agent.load(std::memory_order_acquire);
-    const hands::PublishKind published = slot->track.Capture(
-        agent, g_fixedSerial, g_presentationClock->Generation(), *original);
+    const hands::PublishKind published =
+        renderthread::Released()
+            ? hands::PublishKind::unchanged
+            : slot->track.Capture(agent, g_fixedSerial, g_presentationClock->Generation(),
+                                  *original);
     switch (published) {
     case hands::PublishKind::appended:
     case hands::PublishKind::resetGeneration:
@@ -2013,7 +2031,9 @@ void CaptureAndApplyWorldPose(void* const mesh) noexcept {
         slot->boneCount = matrices.count;
     }
 
-    if (slot->lastCapturedSerial != g_fixedSerial) {
+    if (slot->lastCapturedSerial != g_fixedSerial && renderthread::Released()) {
+        g_windowCaptureMisses.fetch_add(1, std::memory_order_relaxed);
+    } else if (slot->lastCapturedSerial != g_fixedSerial) {
         pose::Pose authoritative{};
         authoritative.boneCount = matrices.count;
         std::memcpy(authoritative.bones.data(), matrices.begin, matrixBytes);
@@ -2032,6 +2052,7 @@ void CaptureAndApplyWorldPose(void* const mesh) noexcept {
         }
     }
 
+    if (g_captureOnlyPass) return;
     const pose::SampleResult sampled =
         slot->history.Evaluate(g_latestClockSample);
     if (sampled.kind != pose::SampleKind::applied ||
@@ -2230,7 +2251,9 @@ void CaptureAndApplyAgentPose(void* const mesh) noexcept {
         slot->boneCount = matrices.count;
     }
 
-    if (slot->lastCapturedSerial != g_fixedSerial) {
+    if (slot->lastCapturedSerial != g_fixedSerial && renderthread::Released()) {
+        g_windowCaptureMisses.fetch_add(1, std::memory_order_relaxed);
+    } else if (slot->lastCapturedSerial != g_fixedSerial) {
         pose::Pose authoritative{};
         authoritative.boneCount = matrices.count;
         std::memcpy(authoritative.bones.data(), matrices.begin, matrixBytes);
@@ -2249,6 +2272,7 @@ void CaptureAndApplyAgentPose(void* const mesh) noexcept {
         }
     }
 
+    if (g_captureOnlyPass) return;
     const pose::SampleResult sampled =
         slot->history.Evaluate(g_latestClockSample);
     if (sampled.kind != pose::SampleKind::applied ||
@@ -4301,6 +4325,11 @@ void ReportTelemetry(const bool force) {
         }
     }
     if (renderthread::Installed()) {
+        message << L"; pre-release passes=" << g_preReleasePasses.load()
+                << L", models=" << g_preReleaseModels.load()
+                << L", poses=" << g_preReleasePoses.load()
+                << L", windowCaptureMisses=" << g_windowCaptureMisses.load()
+                << L", deletionsSeen=" << g_deletionsSeen.load();
         message << L"; render thread before/after setup: modelCalls="
                 << g_stageModelCalls[0].load() << L"/" << g_stageModelCalls[1].load()
                 << L", captures=" << g_stageCaptures[0].load() << L"/"
@@ -4818,7 +4847,12 @@ void UpdaterRunMessageDetour(void* const self, const int message,
         g_telemetryActive.load(std::memory_order_relaxed);
     // Overlap: the frame in flight finishes before OnDraw samples the clock,
     // fills the GUI queues or hands the next frame over.
-    if (message == 2) renderthread::BeforeDraw();
+    if (message == 2) {
+        renderthread::BeforeDraw();
+        // Moved objects held during the last frame's culling window go in
+        // before OnDraw and the next frame.
+        containers::FlushDeferred();
+    }
     if (active && message == 2) {
         double alpha = 0.0;
         double wallTimeSeconds = 0.0;
@@ -5117,7 +5151,9 @@ hands::Matrix* SubMeshGetModelMatrixDetour(void* const subMesh,
             }
         }
         if (history != nullptr) {
-            if (history->lastCapturedSerial != g_fixedSerial) {
+            if (history->lastCapturedSerial != g_fixedSerial && renderthread::Released()) {
+                g_windowCaptureMisses.fetch_add(1, std::memory_order_relaxed);
+            } else if (history->lastCapturedSerial != g_fixedSerial) {
                 const hands::PublishKind published = history->history.Publish(
                     g_fixedSerial, g_presentationClock->Generation(), *original);
                 history->lastCapturedSerial = g_fixedSerial;
@@ -5555,6 +5591,83 @@ bool InstallPaletteCopies(std::wstring& error) {
     return true;
 }
 
+// Stage 1b: the render thread, at the release point, while the main thread
+// still waits. What the renderer's setup would capture on first use (model
+// matrices of tracked sub-meshes, palettes of tracked pose meshes) is
+// captured now, from the state the frame was built from; inside the released
+// frame the RIL only evaluates.
+bool RecentlyTouched(const std::uint64_t touched) noexcept {
+    return touched != 0 && touched <= g_fixedSerial && g_fixedSerial - touched <= 2;
+}
+
+void PreReleaseCaptures() noexcept {
+    if (!g_telemetryActive.load(std::memory_order_relaxed)) return;
+    g_preReleasePasses.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t models = 0;
+    for (const auto& slot : g_worldModelSlots) {
+        if (slot.subMesh != 0 && RecentlyTouched(slot.lastTouchedSerial)) {
+            (void)SubMeshGetModelMatrixDetour(reinterpret_cast<void*>(slot.subMesh), nullptr);
+            ++models;
+        }
+    }
+    for (const auto& slot : g_agentModelSlots) {
+        if (slot.subMesh != 0 && RecentlyTouched(slot.lastTouchedSerial)) {
+            (void)SubMeshGetModelMatrixDetour(reinterpret_cast<void*>(slot.subMesh), nullptr);
+            ++models;
+        }
+    }
+    for (const auto& history : g_handObjectHistories) {
+        if (history.occupied && history.subMesh != nullptr) {
+            (void)SubMeshGetModelMatrixDetour(history.subMesh, nullptr);
+            ++models;
+        }
+    }
+    std::uint64_t poses = 0;
+    g_captureOnlyPass = true;
+    for (const auto& slot : g_worldPoseSlots) {
+        if (slot.mesh != 0 && !slot.overridden && RecentlyTouched(slot.lastTouchedSerial)) {
+            g_originalMeshUpdateGraphics(reinterpret_cast<void*>(slot.mesh));
+            CaptureAndApplyWorldPose(reinterpret_cast<void*>(slot.mesh));
+            ++poses;
+        }
+    }
+    for (const auto& slot : g_agentPoseSlots) {
+        if (slot.mesh != 0 && !slot.overridden && RecentlyTouched(slot.lastTouchedSerial)) {
+            g_originalMeshUpdateGraphics(reinterpret_cast<void*>(slot.mesh));
+            CaptureAndApplyAgentPose(reinterpret_cast<void*>(slot.mesh));
+            ++poses;
+        }
+    }
+    g_captureOnlyPass = false;
+    g_preReleaseModels.fetch_add(models, std::memory_order_relaxed);
+    g_preReleasePoses.fetch_add(poses, std::memory_order_relaxed);
+}
+
+// Main thread, before a guarded object (renderable, mesh, GPU resource) is
+// deleted (lifetime guard; no frame is in flight then): entries for it stop
+// counting as recently used, so the next pre-release pass leaves them alone.
+void OnGuardedDeletion(const std::uintptr_t object) {
+    g_deletionsSeen.fetch_add(1, std::memory_order_relaxed);
+    for (auto& slot : g_worldModelSlots) {
+        if (slot.subMesh == object) slot.lastTouchedSerial = 0;
+    }
+    for (auto& slot : g_agentModelSlots) {
+        if (slot.subMesh == object) slot.lastTouchedSerial = 0;
+    }
+    for (auto& history : g_handObjectHistories) {
+        if (reinterpret_cast<std::uintptr_t>(history.subMesh) == object) {
+            history.occupied = false;
+            history.subMesh = nullptr;
+        }
+    }
+    for (auto& slot : g_worldPoseSlots) {
+        if (slot.mesh == object) slot.lastTouchedSerial = 0;
+    }
+    for (auto& slot : g_agentPoseSlots) {
+        if (slot.mesh == object) slot.lastTouchedSerial = 0;
+    }
+}
+
 void ViewportRenderDetour(void* const scene, void* const viewport,
                           const float timeStep,
                           const std::uint64_t flags) {
@@ -5825,6 +5938,7 @@ void FinishTelemetry() {
 void EngineRunDetour(void* const self) {
     renderthread::SetMainThread();
     lifetimes::SetMainThread();
+    containers::SetMainThread();
     datawatch::SetMainThread();
     timeprobe::SetMainThread();
     renderjobs::SetEngine(self);
@@ -6384,6 +6498,15 @@ bool Initialize(const target::RuntimeMappings& mappings,
         renderOptions.postRenderOnMain = options.renderThreadPostRenderOnMain;
         renderOptions.skipRenderScripts = options.renderThreadSkipRenderScripts;
         renderOptions.overlap = options.renderThreadOverlap && g_cameraCopiesEnabled;
+        // Overlapped culling: the RIL's pose captures move before the release,
+        // which needs the palette copies (no live palette written in the window).
+        renderOptions.overlapCulling = options.renderThreadOverlapCulling &&
+                                       options.renderThreadLifetimeGuard &&
+                                       g_paletteCopiesEnabled;
+        if (options.renderThreadOverlapCulling && !renderOptions.overlapCulling) {
+            log::Write(log::Level::error,
+                       L"Overlapped culling off: it needs LifetimeGuard and PaletteCopies.");
+        }
         if (options.renderThreadOverlap && !g_cameraCopiesEnabled) {
             log::Write(log::Level::error,
                        L"Render thread overlap off: it needs [RenderThread] CameraCopies (the "
@@ -6407,7 +6530,29 @@ bool Initialize(const target::RuntimeMappings& mappings,
                 log::Write(log::Level::error,
                            L"Lifetime guard not installed: " + lifetimeError);
             } else if (options.renderThreadLifetimeGuard) {
-                renderthread::SetArmLifetimes(&lifetimes::Arm);
+                // Armed for good: deletions are reported in every mode (the
+                // RIL forgets the objects); it waits only for a frame in flight.
+                lifetimes::SetDeletionObserver(&OnGuardedDeletion);
+                lifetimes::Arm(true);
+            }
+            if (renderOptions.overlap && options.renderThreadOverlapCulling) {
+                pe::Image containerImage{};
+                std::wstring containerError;
+                containers::Hooks hooks{};
+                hooks.windowOpen = []() { return renderthread::CullingWindowOpen(); };
+                hooks.waitWindow = []() { renderthread::WaitCullingWindow(); };
+                hooks.updated = []() { renderthread::ContainersUpdated(); };
+                if (!pe::Load(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)),
+                              containerImage) ||
+                    !containers::Install(containerImage, 0, renderthread::ThreadId(), hooks,
+                                         containerError)) {
+                    log::Write(log::Level::error,
+                               L"Overlapped culling off: container guard not installed: " +
+                                   containerError);
+                } else {
+                    renderthread::SetBeforeRelease(&PreReleaseCaptures);
+                    g_overlapCullingActive = true;
+                }
             }
             if (options.renderThreadJobs && !renderjobs::Install(renderError)) {
                 log::Write(log::Level::error,

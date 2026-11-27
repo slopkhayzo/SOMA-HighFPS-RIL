@@ -165,6 +165,14 @@ std::atomic<std::uint64_t> g_releasedFrames{0};
 std::atomic<std::uint64_t> g_frameWaits{0};
 std::atomic<std::uint64_t> g_frameWaitTicks{0};
 std::atomic<std::uint64_t> g_guiDeferred{0};
+// Stage 1b.
+bool g_overlapCulling = false;
+std::atomic<std::uint64_t> g_setupDone{0};   // highest scene ticket whose setup has ended
+std::uint64_t g_windowTicket = 0;            // main: the released frame's scene ticket
+bool g_releasedNow = false;                  // render thread: the main thread runs again
+BeforeReleaseFn g_beforeRelease = nullptr;
+std::atomic<std::uint64_t> g_windowWaits{0};
+std::atomic<std::uint64_t> g_windowWaitTicks{0};
 
 // --- handing calls to the render thread -----------------------------------
 
@@ -274,16 +282,31 @@ using SetupFn = void (*)(void* renderer);
 SetupFn g_setup = nullptr;
 constexpr std::uintptr_t kSetupRva = 0x2832A0;
 
+// Render thread: the scene ticket being rendered, kept for the window's end.
+std::uint64_t g_sceneTicketForWindow = 0;
+
+// Render thread: lets the main thread go on with the next tick.
+void Release() {
+    if (g_runningSceneTicket == 0) return;
+    if (g_beforeRelease != nullptr && g_overlapCulling) g_beforeRelease();
+    g_releasedNow = true;
+    g_released.store(g_runningSceneTicket, std::memory_order_seq_cst);
+    g_runningSceneTicket = 0;
+    g_releasedFrames.fetch_add(1, std::memory_order_relaxed);
+    if (g_mainSleeping.exchange(false, std::memory_order_seq_cst)) SetEvent(g_wakeMain);
+}
+
 void SetupDetour(void* renderer) {
     g_setup(renderer);
     if (g_renderThread == 0 || GetCurrentThreadId() != g_renderThread) return;
     g_pastSetup = true;
-    if (g_runningSceneTicket != 0) {
-        // Release the main thread: the scene's culling and render lists are
-        // done; what follows reads them and the GPU.
-        g_released.store(g_runningSceneTicket, std::memory_order_seq_cst);
-        g_runningSceneTicket = 0;
-        g_releasedFrames.fetch_add(1, std::memory_order_relaxed);
+    // Stage 1: the scene's culling and render lists are done; what follows
+    // reads them and the GPU. Stage 1b released earlier: this closes the
+    // container window.
+    Release();
+    if (g_sceneTicketForWindow != 0) {
+        g_setupDone.store(g_sceneTicketForWindow, std::memory_order_seq_cst);
+        g_sceneTicketForWindow = 0;
         if (g_mainSleeping.exchange(false, std::memory_order_seq_cst)) SetEvent(g_wakeMain);
     }
 }
@@ -292,6 +315,8 @@ void RunScene(void* argument) {
     g_pastSetup = false;
     const auto& call = *static_cast<const SceneCall*>(argument);
     g_runningSceneTicket = call.ticket;
+    g_sceneTicketForWindow = call.ticket;
+    g_releasedNow = false;
     if (call.fence != nullptr) {
         g_gl.waitSync(call.fence, 0, kGlTimeoutIgnored);
         g_gl.deleteSync(call.fence);
@@ -299,6 +324,12 @@ void RunScene(void* argument) {
     const std::uint64_t begin = Now();
     g_sceneRender(call.scene, call.frameTime, call.flags);
     g_runningSceneTicket = 0;
+    g_releasedNow = false;
+    if (g_sceneTicketForWindow != 0) {
+        // No setup ran (no world): the window closes with the scene.
+        g_setupDone.store(g_sceneTicketForWindow, std::memory_order_seq_cst);
+        g_sceneTicketForWindow = 0;
+    }
     Add(g_renderTicks, Now() - begin);
 }
 
@@ -574,6 +605,7 @@ void SceneRenderDetour(void* scene, float frameTime, std::uint64_t flags) {
             g_sceneCallStorage.ticket = g_posted.load(std::memory_order_relaxed) + 1;
             const std::uint64_t ticket = Post(&RunScene, &g_sceneCallStorage);
             g_frameTicket = ticket;
+            g_windowTicket = ticket;
             WaitForRelease(ticket);
             g_inHandoff = false;
             Add(g_calls, 1);
@@ -719,6 +751,7 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
     }
     g_postRenderOnMain = options.postRenderOnMain;
     g_overlap = options.overlap;
+    g_overlapCulling = options.overlap && options.overlapCulling;
     if (g_overlap) {
         // mov [rsp+8],rbx; push rdi; sub rsp,20h; mov rax,[rcx+88h]
         static constexpr std::uint8_t kGuiPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48,
@@ -828,6 +861,52 @@ void BeforeDraw() noexcept {
     }
 }
 
+bool Released() noexcept {
+    return g_renderThread != 0 && GetCurrentThreadId() == g_renderThread && g_releasedNow;
+}
+
+void SetBeforeRelease(BeforeReleaseFn callback) noexcept { g_beforeRelease = callback; }
+
+bool CullingWindowOpen() noexcept {
+    return g_overlapCulling && OnMainThread() && g_windowTicket != 0 &&
+           g_setupDone.load(std::memory_order_acquire) < g_windowTicket &&
+           g_completed.load(std::memory_order_acquire) < g_windowTicket;
+}
+
+void WaitCullingWindow() noexcept {
+    if (!CullingWindowOpen()) return;
+    const std::uint64_t begin = Now();
+    const std::uint64_t ticket = g_windowTicket;
+    const std::uint64_t spinEnd = Now() + g_mainSpinTicks;
+    const auto closed = [ticket] {
+        return g_setupDone.load(std::memory_order_acquire) >= ticket ||
+               g_completed.load(std::memory_order_acquire) >= ticket;
+    };
+    while (!closed()) {
+        if (Now() < spinEnd) {
+            _mm_pause();
+            continue;
+        }
+        g_mainSleeping.store(true, std::memory_order_seq_cst);
+        if (!closed() &&
+            MsgWaitForMultipleObjectsEx(1, &g_wakeMain, INFINITE, QS_SENDMESSAGE, 0) !=
+                WAIT_OBJECT_0) {
+            MSG message;
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        g_mainSleeping.store(false, std::memory_order_relaxed);
+    }
+    g_windowWaits.fetch_add(1, std::memory_order_relaxed);
+    g_windowWaitTicks.fetch_add(Now() - begin, std::memory_order_relaxed);
+}
+
+void ContainersUpdated() noexcept {
+    if (!g_overlapCulling || g_renderThread == 0 || GetCurrentThreadId() != g_renderThread) {
+        return;
+    }
+    Release();
+}
+
 bool PastSetup() noexcept {
     return g_renderThread != 0 && GetCurrentThreadId() == g_renderThread && g_pastSetup;
 }
@@ -876,7 +955,7 @@ void Stop() noexcept {
                  L"rendering %.1f ms, switching %.1f ms; PostRender on the main thread %llu, "
                  L"OnRenderSolid scripts skipped %llu of %llu (first caller thread %lu, render thread %lu); "
                  L"overlap: %llu frames released at setup end, %llu frame waits (%.1f ms), "
-                 L"%llu GUI clears deferred",
+                 L"%llu GUI clears deferred, %llu container-window waits (%.1f ms)",
                  static_cast<unsigned long long>(stats.frames),
                  static_cast<unsigned long long>(stats.serialFrames),
                  static_cast<unsigned long long>(stats.toRender),
@@ -890,7 +969,9 @@ void Stop() noexcept {
                  static_cast<unsigned long>(g_renderThread),
                  static_cast<unsigned long long>(stats.released),
                  static_cast<unsigned long long>(stats.frameWaits), stats.frameWaitMs,
-                 static_cast<unsigned long long>(stats.guiDeferred));
+                 static_cast<unsigned long long>(stats.guiDeferred),
+                 static_cast<unsigned long long>(g_windowWaits.load()),
+                 static_cast<double>(g_windowWaitTicks.load()) / g_ticksPerMs);
     log::Write(log::Level::info, text);
 }
 
