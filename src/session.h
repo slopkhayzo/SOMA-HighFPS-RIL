@@ -61,6 +61,13 @@ void OnFrame() noexcept;
 void OnTickEnd(const void* camera) noexcept;
 // Ticks since recording/playback started, -1 outside a running session.
 [[nodiscard]] std::int32_t CurrentTick() noexcept;
+
+// Stall probe ([Probe] StallStacksMs, development): when no frame has started
+// for that long, logs the main thread's and the render thread's stacks once
+// per stall (at most 40 per run). Works without a session.
+void StartStallProbe(unsigned int thresholdMs, std::uint32_t renderThreadId) noexcept;
+// Main thread, every OnDraw (and at cEngine::Run entry, to name the thread).
+void NoteFrame() noexcept;
 // The thread that presents, right before SDL_GL_SwapWindow.
 void BeforePresent() noexcept;
 

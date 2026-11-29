@@ -323,6 +323,7 @@ void RunScene(void* argument) {
     }
     const std::uint64_t begin = Now();
     g_sceneRender(call.scene, call.frameTime, call.flags);
+    frame_trace::SceneDone(static_cast<std::int64_t>(Now() - begin));
     g_runningSceneTicket = 0;
     g_releasedNow = false;
     if (g_sceneTicketForWindow != 0) {
@@ -846,6 +847,7 @@ bool WaitForFrame() noexcept {
     }
     const std::uint64_t begin = Now();
     WaitFor(g_frameTicket);
+    frame_trace::AddWait(static_cast<std::int64_t>(Now() - begin));
     g_frameWaits.fetch_add(1, std::memory_order_relaxed);
     g_frameWaitTicks.fetch_add(Now() - begin, std::memory_order_relaxed);
     return true;

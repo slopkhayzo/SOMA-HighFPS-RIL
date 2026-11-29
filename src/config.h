@@ -48,6 +48,9 @@ struct Settings {
     // Soma.exe RVAs (hex, comma-separated, at most eight) of functions taking
     // only integer/pointer arguments: inclusive time per call.
     std::wstring timeFunctions;
+    // Log the main and render threads' stacks when no frame has started for
+    // this many milliseconds (0: off).
+    unsigned int stallStacksMs = 0;
     // [RenderThread]: the renderer on a thread of its own (development).
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;   // microseconds

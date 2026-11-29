@@ -22,6 +22,12 @@ void MessageEnd(int message) noexcept;
 // What the frame shows: the presentation clock's older serial plus alpha,
 // in ticks; valid=false when the clock had no sample (frame shown stock).
 void Shown(std::uint64_t olderSerial, double alpha, bool valid) noexcept;
+// Main thread: time it spent waiting for the render thread's frame in
+// flight (renderthread::WaitForFrame), counted in the frame being built.
+void AddWait(std::int64_t ticks) noexcept;
+// The thread that ran cScene::Render, when it returns: its duration, for the
+// frame about to be swapped (render thread) or being built (main thread).
+void SceneDone(std::int64_t ticks) noexcept;
 // Main thread, when the frame's present is handed to the render thread.
 void FrameEnd() noexcept;
 void SwapBegin() noexcept;

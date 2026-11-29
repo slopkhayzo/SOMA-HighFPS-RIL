@@ -25,6 +25,9 @@ struct Record {
     std::int32_t sessionTick = -1;
     std::uint16_t ticks = 0;     // PostUpdate messages (completed ticks) in the frame
     std::uint16_t pad = 0;
+    float waitUs = 0.0F;         // main thread waiting for the frame in flight
+    float sceneUs = 0.0F;        // cScene::Render, on whichever thread ran it
+    float mainFrameUs = 0.0F;    // main thread: since its previous FrameEnd (render thread only)
 };
 
 bool g_enabled = false;
@@ -38,6 +41,8 @@ std::int64_t g_origin = 0;
 std::int64_t g_messageStart[kMessages]{};
 std::int64_t g_drawEnd = 0;
 std::int64_t g_swapStart = 0;
+std::atomic<std::int64_t> g_lastSceneTicks{0}; // the thread that ran cScene::Render
+std::int64_t g_lastFrameEnd = 0;                // main thread
 
 // Frames closed by FrameEnd (main thread) and not yet swapped: single
 // producer, single consumer.
@@ -100,8 +105,21 @@ void Shown(std::uint64_t olderSerial, double alpha, bool valid) noexcept {
     g_current.shownTicks = valid ? static_cast<double>(olderSerial) + alpha : -1.0;
 }
 
+void AddWait(std::int64_t ticks) noexcept {
+    if (!g_enabled) return;
+    g_current.waitUs += Us(ticks);
+}
+
+void SceneDone(std::int64_t ticks) noexcept {
+    if (!g_enabled) return;
+    g_lastSceneTicks.store(ticks, std::memory_order_relaxed);
+}
+
 void FrameEnd() noexcept {
     if (!g_enabled) return;
+    const std::int64_t now = Now();
+    g_current.mainFrameUs = g_lastFrameEnd != 0 ? Us(now - g_lastFrameEnd) : 0.0F;
+    g_lastFrameEnd = now;
     const std::uint64_t head = g_closedHead.load(std::memory_order_relaxed);
     if (head - g_closedTail.load(std::memory_order_acquire) >= kClosed) {
         ++g_dropped; // the swap side is far behind: drop this frame's record
@@ -127,6 +145,7 @@ void SwapBegin() noexcept {
     }
     g_swapping->drawEndToSwapUs =
         g_swappingDrawEnd != 0 ? Us(g_swapStart - g_swappingDrawEnd) : 0.0F;
+    g_swapping->sceneUs = Us(g_lastSceneTicks.exchange(0, std::memory_order_relaxed));
 }
 
 void SwapEnd(std::int32_t sessionTick) noexcept {
@@ -162,7 +181,7 @@ void Write() noexcept {
     }
     std::fputs("swap_end_us,ticks,session_tick,shown_ticks,draw_end_to_swap_us,swap_us", file);
     for (int message = 0; message < kMessages; ++message) std::fprintf(file, ",msg%d_us", message);
-    std::fputc('\n', file);
+    std::fputs(",wait_us,scene_us,main_frame_us\n", file);
     for (std::size_t index = 0; index < g_count; ++index) {
         const Record& r = g_records[index];
         std::fprintf(file, "%.1f,%u,%d,%.5f,%.1f,%.1f", r.swapEndUs, r.ticks, r.sessionTick,
@@ -170,7 +189,7 @@ void Write() noexcept {
         for (int message = 0; message < kMessages; ++message) {
             std::fprintf(file, ",%.1f", r.messageUs[message]);
         }
-        std::fputc('\n', file);
+        std::fprintf(file, ",%.1f,%.1f,%.1f\n", r.waitUs, r.sceneUs, r.mainFrameUs);
     }
     std::fclose(file);
     log::Write(log::Level::info, L"Frame trace: wrote " + std::to_wstring(g_count) +

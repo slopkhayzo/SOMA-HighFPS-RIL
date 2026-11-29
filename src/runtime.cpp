@@ -4848,6 +4848,7 @@ void UpdaterRunMessageDetour(void* const self, const int message,
     // Overlap: the frame in flight finishes before OnDraw samples the clock,
     // fills the GUI queues or hands the next frame over.
     if (message == 2) {
+        session::NoteFrame();
         renderthread::BeforeDraw();
         // Moved objects held during the last frame's culling window go in
         // before OnDraw and the next frame.
@@ -6621,6 +6622,7 @@ bool Initialize(const target::RuntimeMappings& mappings,
             log::Write(log::Level::info, L"Data watch installed on " + options.dataWatch);
         }
     }
+    session::StartStallProbe(options.stallStacksMs, renderthread::ThreadId());
     const MH_STATUS enableStatus = MH_EnableHook(MH_ALL_HOOKS);
     if (enableStatus != MH_OK) {
         error = HookError(L"MH_EnableHook", enableStatus);

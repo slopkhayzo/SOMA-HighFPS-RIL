@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace soma::session {
@@ -683,6 +684,43 @@ void LogStack(DWORD threadId, const wchar_t* label) {
     log::Write(log::Level::error, line.str());
 }
 
+// ---- stall probe ----------------------------------------------------------
+std::atomic<std::uint64_t> g_stallFrames{0};
+std::atomic<DWORD> g_stallMainThread{0};
+DWORD g_stallRenderThread = 0;
+unsigned int g_stallThresholdMs = 0;
+
+DWORD WINAPI StallMain(void*) {
+    std::uint64_t lastFrames = 0;
+    double lastChange = Now();
+    bool logged = false;
+    int reports = 0;
+    for (;;) {
+        Sleep(10);
+        const double now = Now();
+        const std::uint64_t frames = g_stallFrames.load(std::memory_order_relaxed);
+        if (frames != lastFrames) {
+            lastFrames = frames;
+            lastChange = now;
+            logged = false;
+            continue;
+        }
+        const DWORD main = g_stallMainThread.load(std::memory_order_relaxed);
+        if (logged || main == 0 || frames == 0 || reports >= 40 ||
+            (now - lastChange) * 1000.0 < g_stallThresholdMs) {
+            continue;
+        }
+        logged = true;
+        ++reports;
+        log::Write(log::Level::warning,
+                   L"Stall probe: no frame for " +
+                       std::to_wstring(static_cast<int>((now - lastChange) * 1000.0)) +
+                       L" ms (session tick " + std::to_wstring(g_tick) + L"); stacks follow");
+        LogStack(main, L"main (stall)");
+        if (g_stallRenderThread != 0) LogStack(g_stallRenderThread, L"render (stall)");
+    }
+}
+
 DWORD WINAPI WatchdogMain(void*) {
     std::int32_t lastTick = -2;
     double lastChange = 0.0;
@@ -764,7 +802,13 @@ void BeforePresent() noexcept {
     for (wchar_t& ch : file) {
         if (ch == L' ') ch = L'_';
     }
-    WriteBmp(file, width, height, g_capturePixels.data());
+    // The file is written on a thread of its own: a synchronous 8 MB write
+    // stalled frames by up to 0.9 s and showed up in every frame trace that
+    // took captures.
+    std::thread([file, width, height, pixels = std::move(g_capturePixels)]() {
+        WriteBmp(file, width, height, pixels.data());
+    }).detach();
+    g_capturePixels = {};
 }
 
 bool Install(const Options& options, std::wstring& error) {
@@ -1235,6 +1279,23 @@ void OnTickEnd(const void* camera) noexcept {
     g_watchTick.store(g_tick, std::memory_order_relaxed);
     if (g_options.mode == Mode::playback) g_comparison.Add(sample);
     ++g_tick;
+}
+
+void StartStallProbe(const unsigned int thresholdMs, const std::uint32_t renderThreadId) noexcept {
+    if (thresholdMs == 0) return;
+    g_stallThresholdMs = thresholdMs;
+    g_stallRenderThread = renderThreadId;
+    const HANDLE thread = CreateThread(nullptr, 0, &StallMain, nullptr, 0, nullptr);
+    if (thread != nullptr) CloseHandle(thread);
+    log::Write(log::Level::info, L"Stall probe on: stacks after " +
+                                     std::to_wstring(thresholdMs) + L" ms without a frame");
+}
+
+void NoteFrame() noexcept {
+    if (g_stallMainThread.load(std::memory_order_relaxed) == 0) {
+        g_stallMainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    }
+    g_stallFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace soma::session
