@@ -5916,6 +5916,7 @@ void FinishTelemetry() {
         }
     }
     datawatch::Report();
+    containers::Report();
     timeprobe::Report();
     if (const renderjobs::Stats jobs = renderjobs::Read(); jobs.created) {
         log::Write(log::Level::info,

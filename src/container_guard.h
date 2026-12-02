@@ -50,5 +50,7 @@ void SetMainThread();
 // closed. Cheap when there are none.
 void FlushDeferred();
 [[nodiscard]] Stats Read();
+// Writes per-method wait counts and the busiest callers to the log.
+void Report();
 
 } // namespace soma::containers
