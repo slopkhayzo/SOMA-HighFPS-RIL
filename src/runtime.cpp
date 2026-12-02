@@ -9,6 +9,7 @@
 #include "pose_interpolation.h"
 #include "census.h"
 #include "frame_trace.h"
+#include "game_addresses.h"
 #include "pe_image.h"
 #include "phases.h"
 #include "presentation_clock.h"
@@ -5201,9 +5202,6 @@ bool CreateHook(void* target, void* detour, void** original, const wchar_t* name
 // camera), so a byte copy is complete.
 using CameraFrustumGetter = void* (*)(void* camera, std::uint8_t flag);
 using CameraProjectionGetter = void* (*)(void* camera);
-constexpr std::uintptr_t kCameraFrustumGetterRva = 0x271B80;
-constexpr std::uintptr_t kCameraBaseFrustumGetterRva = 0x2719A0;
-constexpr std::uintptr_t kCameraProjectionGetterRva = 0x271870;
 constexpr std::size_t kCameraProjectionSize = 0x40;
 
 CameraFrustumGetter g_originalCameraFrustum = nullptr;
@@ -5431,27 +5429,32 @@ bool InstallCameraCopies(std::wstring& error) {
         }
         return true;
     };
-    const std::uintptr_t frustum = base + kCameraFrustumGetterRva;
-    const std::uintptr_t baseFrustum = base + kCameraBaseFrustumGetterRva;
-    const std::uintptr_t projection = base + kCameraProjectionGetterRva;
+    (void)base;
+    const std::uintptr_t frustum = addresses::Get(addresses::Name::cameraFrustum);
+    const std::uintptr_t baseFrustum = addresses::Get(addresses::Name::cameraBaseFrustum);
+    const std::uintptr_t projection = addresses::Get(addresses::Name::cameraProjection);
+    if (frustum == 0 || baseFrustum == 0 || projection == 0) {
+        error = L"the camera getters were not found in this Soma.exe";
+        return false;
+    }
     // push rbp; push rsi; push r12; lea rbp,[rsp-70h]; sub rsp,170h;
     // xorps xmm0,xmm0; movzx r12d,dl
     if (!matches(frustum, {0x40, 0x55, 0x56, 0x41, 0x54, 0x48, 0x8D, 0x6C, 0x24, 0x90,
                            0x48, 0x81, 0xEC, 0x70, 0x01, 0x00, 0x00, 0x0F, 0x57, 0xC0,
                            0x44, 0x0F, 0xB6, 0xE2})) {
-        error = L"the camera frustum getter does not match at RVA 0x271B80";
+        error = L"the camera frustum getter does not match";
         return false;
     }
     // push rbp; push r13; sub rsp,0A8h; cmp byte [rcx+70Ch],0
     if (!matches(baseFrustum, {0x40, 0x55, 0x41, 0x55, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00,
                                0x00, 0x80, 0xB9, 0x0C, 0x07, 0x00, 0x00, 0x00})) {
-        error = L"the camera base frustum getter does not match at RVA 0x2719A0";
+        error = L"the camera base frustum getter does not match";
         return false;
     }
     // push rbx; sub rsp,20h; cmp byte [rcx+709h],0; mov rbx,rcx
     if (!matches(projection, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0x09, 0x07,
                               0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9})) {
-        error = L"the camera projection getter does not match at RVA 0x271870";
+        error = L"the camera projection getter does not match";
         return false;
     }
     g_cameraFrustumTarget = reinterpret_cast<void*>(frustum);
@@ -5488,8 +5491,6 @@ bool InstallCameraCopies(std::wstring& error) {
 // as it returns. Arguments are passed through untouched.
 using SubMeshUpdateFn = void* (*)(void* subMesh, void* a1, void* a2, void* a3);
 using SubMeshPaletteFn = void* (*)(void* subMesh);
-constexpr std::uintptr_t kSubMeshUpdateRva = 0x338900;
-constexpr std::uintptr_t kSubMeshPaletteRva = 0x3388E0;
 constexpr std::size_t kSubMeshOwnerMesh = 0x1C8;
 SubMeshUpdateFn g_originalSubMeshUpdate = nullptr;
 SubMeshPaletteFn g_originalSubMeshPalette = nullptr;
@@ -5560,18 +5561,23 @@ bool InstallPaletteCopies(std::wstring& error) {
         }
         return true;
     };
-    const std::uintptr_t update = base + kSubMeshUpdateRva;
-    const std::uintptr_t palette = base + kSubMeshPaletteRva;
+    (void)base;
+    const std::uintptr_t update = addresses::Get(addresses::Name::subMeshUpdate);
+    const std::uintptr_t palette = addresses::Get(addresses::Name::subMeshPalette);
+    if (update == 0 || palette == 0) {
+        error = L"cSubMeshEntity slots 12 and 33 were not found in this Soma.exe";
+        return false;
+    }
     // push rbx; sub rsp,70h; mov rbx,rcx; mov rcx,[rcx+1C8h]; call (UpdateGraphicsForFrame)
     if (!matches(update, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0xD9, 0x48, 0x8B,
                           0x89, 0xC8, 0x01, 0x00, 0x00, 0xE8})) {
-        error = L"cSubMeshEntity slot 12 does not match at RVA 0x338900";
+        error = L"cSubMeshEntity slot 12 does not match";
         return false;
     }
     // mov rax,[rcx+1C8h]; test rax,rax; je; mov rax,[rax+360h]
     if (!matches(palette, {0x48, 0x8B, 0x81, 0xC8, 0x01, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74,
                            -1, 0x48, 0x8B, 0x80, 0x60, 0x03, 0x00, 0x00})) {
-        error = L"cSubMeshEntity slot 33 does not match at RVA 0x3388E0";
+        error = L"cSubMeshEntity slot 33 does not match";
         return false;
     }
     g_subMeshUpdateTarget = reinterpret_cast<void*>(update);

@@ -1,5 +1,6 @@
 #include "container_guard.h"
 
+#include "game_addresses.h"
 #include "guard_thunks.h"
 #include "logger.h"
 #include "rtti.h"
@@ -22,8 +23,6 @@ std::uint64_t Now() {
 // SOMA, GOG build (census and probes: slots and RVAs as found there).
 constexpr const char* kManagerClass = "hpl::cRenderableContainer_Manager";
 constexpr const char* kHashTreeClass = "hpl::cRenderableContainer_HashTree";
-constexpr std::uintptr_t kManagerUpdateRva = 0x2A4300; // Manager v20: the per-frame update
-constexpr std::uintptr_t kMovedInsertRva = 0x2A6510;   // Manager +0x10 v1: a renderable moved
 
 using MethodFn = void (*)(void* self);
 using MovedFn = void (*)(void* self, void* renderable);
@@ -147,8 +146,11 @@ bool Install(const pe::Image& image, const std::uint32_t mainThreadId,
     auto** managerSlots = reinterpret_cast<void**>(manager->address);
     auto** movedSlots = reinterpret_cast<void**>(managerMoved->address);
     // Soft check: the slots must still point where this build's code does.
-    if (reinterpret_cast<std::uintptr_t>(managerSlots[20]) != image.base + kManagerUpdateRva ||
-        reinterpret_cast<std::uintptr_t>(movedSlots[1]) != image.base + kMovedInsertRva) {
+    const std::uintptr_t managerUpdate = addresses::Get(addresses::Name::containerManagerUpdate);
+    const std::uintptr_t movedInsert = addresses::Get(addresses::Name::containerMovedInsert);
+    if (managerUpdate == 0 || movedInsert == 0 ||
+        reinterpret_cast<std::uintptr_t>(managerSlots[20]) != managerUpdate ||
+        reinterpret_cast<std::uintptr_t>(movedSlots[1]) != movedInsert) {
         error = L"the container manager's update or moved-object slot is not this build's "
                 L"(or another mod redirects it)";
         return false;

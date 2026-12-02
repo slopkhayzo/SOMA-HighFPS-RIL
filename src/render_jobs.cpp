@@ -1,5 +1,6 @@
 #include "render_jobs.h"
 
+#include "game_addresses.h"
 #include "logger.h"
 #include "render_thread.h"
 
@@ -15,10 +16,6 @@
 namespace soma::renderjobs {
 namespace {
 
-constexpr std::uintptr_t kAddJobRva = 0x380320;
-constexpr std::uintptr_t kKickRva = 0x3802B0;
-constexpr std::uintptr_t kWaitRva = 0x3800D0;
-constexpr std::uintptr_t kConstructorRva = 0x380360;
 constexpr std::size_t kEngineJobQueue = 0x58;
 // Queue (qwords): [0] ring, [1] read, [2] published, [3] staged, [4] slots,
 // [5] jobs executing, [6] threads inside, [8] workers; 0x68 bytes.
@@ -145,34 +142,37 @@ bool Install(std::wstring& error) {
         error = L"needs the render thread";
         return false;
     }
-    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    const std::uintptr_t addJob = base + kAddJobRva;
-    const std::uintptr_t kick = base + kKickRva;
-    const std::uintptr_t wait = base + kWaitRva;
-    const std::uintptr_t constructor = base + kConstructorRva;
+    const std::uintptr_t addJob = addresses::Get(addresses::Name::jobAddJob);
+    const std::uintptr_t kick = addresses::Get(addresses::Name::jobKick);
+    const std::uintptr_t wait = addresses::Get(addresses::Name::jobWait);
+    const std::uintptr_t constructor = addresses::Get(addresses::Name::jobQueueConstructor);
+    if (addJob == 0 || kick == 0 || wait == 0 || constructor == 0) {
+        error = L"the job queue's functions were not found in this Soma.exe";
+        return false;
+    }
     // sub rsp,28h; test rdx,rdx; jz; mov r9,[rcx+18h]; mov rax,[rcx]; mov [rax+r9*8],rdx
     if (!Matches(addJob, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2, 0x74, -1, 0x4C, 0x8B, 0x49,
                           0x18, 0x48, 0x8B, 0x01, 0x4A, 0x89, 0x14, 0xC8})) {
-        error = L"job AddJob does not match the GOG build at RVA 0x380320";
+        error = L"job AddJob does not match";
         return false;
     }
     // push rbx; sub rsp,20h; cmp byte [rcx+38h],0; mov rbx,rcx; jz; mov rcx,[rcx+58h]
     if (!Matches(kick, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x79, 0x38, 0x00, 0x48, 0x8B,
                         0xD9, 0x74, -1, 0x48, 0x8B, 0x49, 0x58})) {
-        error = L"job Kick does not match the GOG build at RVA 0x3802B0";
+        error = L"job Kick does not match";
         return false;
     }
     // push rsi; sub rsp,20h; mov rsi,rcx; add rcx,30h; mov [rsp+38h],rbp; call
     if (!Matches(wait, {0x40, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF1, 0x48, 0x83, 0xC1,
                         0x30, 0x48, 0x89, 0x6C, 0x24, 0x38, 0xE8})) {
-        error = L"job Wait does not match the GOG build at RVA 0x3800D0";
+        error = L"job Wait does not match";
         return false;
     }
     // mov [rsp+10h],rbx; mov [rsp+18h],rsi; mov [rsp+20h],rdi; push rbp, r12, r13; mov rbp,rsp
     if (!Matches(constructor, {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48,
                                0x89, 0x7C, 0x24, 0x20, 0x55, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8B,
                                0xEC})) {
-        error = L"job queue constructor does not match the GOG build at RVA 0x380360";
+        error = L"job queue constructor does not match";
         return false;
     }
     g_construct = reinterpret_cast<ConstructorFn>(constructor);

@@ -1,14 +1,15 @@
 #include "visibility_patch.h"
 
+#include "game_addresses.h"
+
 #include <Windows.h>
 
 #include <array>
 #include <cstring>
+#include <utility>
 
 namespace soma::visibility {
 namespace {
-
-constexpr std::uintptr_t kFrameCounterRva = 0x792710;
 
 // Soma.exe (GOG): the four simulation-side checks (see the header).
 constexpr std::array<Site, 4> kSites{{
@@ -182,14 +183,37 @@ bool PatchSites(const std::uintptr_t base, const Site* const sites, const std::s
 
 bool Install(std::wstring& error) {
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    for (std::size_t index = 0; index < kSites.size(); ++index) {
-        if (std::memcmp(reinterpret_cast<const void*>(base + kSites[index].rva),
-                        kOriginal[index].data(), kSites[index].size) != 0) {
-            error = L"a visibility check does not match the GOG build";
+    // Each site is found by its pattern (game_addresses) plus its offset in it.
+    constexpr std::array<std::pair<addresses::Name, std::uintptr_t>, 4> kFound{{
+        {addresses::Name::visibilityMeshA, 0x11},
+        {addresses::Name::visibilityMeshB, 0x17},
+        {addresses::Name::visibilityLuxLoop, 0xA},
+        {addresses::Name::visibilityLuxTest, 0xB},
+    }};
+    std::array<Site, 4> sites = kSites;
+    for (std::size_t index = 0; index < sites.size(); ++index) {
+        const std::uintptr_t start = addresses::Get(kFound[index].first);
+        if (start == 0) {
+            error = L"a visibility check was not found in this Soma.exe";
             return false;
         }
+        sites[index].rva = start + kFound[index].second - base;
+        // The memory-counter site's disp32 (bytes 2-5) differs between builds.
+        for (std::size_t byte = 0; byte < sites[index].size; ++byte) {
+            if (sites[index].kind == Kind::memoryCounter && byte >= 2 && byte < 6) continue;
+            if (reinterpret_cast<const std::uint8_t*>(base + sites[index].rva)[byte] !=
+                kOriginal[index][byte]) {
+                error = L"a visibility check does not match";
+                return false;
+            }
+        }
     }
-    return PatchSites(base, kSites.data(), kSites.size(), base + kFrameCounterRva, error);
+    // The frame counter: the address the Lux test compares with.
+    const std::uintptr_t luxTest = base + sites[3].rva;
+    std::int32_t displacement = 0;
+    std::memcpy(&displacement, reinterpret_cast<const void*>(luxTest + 2), sizeof(displacement));
+    const std::uintptr_t counter = luxTest + 6 + static_cast<std::intptr_t>(displacement);
+    return PatchSites(base, sites.data(), sites.size(), counter, error);
 }
 
 } // namespace soma::visibility

@@ -2,6 +2,7 @@
 
 #include "guard_thunks.h"
 #include "frame_trace.h"
+#include "game_addresses.h"
 #include "logger.h"
 #include "pe_image.h"
 #include "rtti.h"
@@ -115,10 +116,25 @@ std::atomic<std::uint64_t> g_scriptsSkipped{0};
 bool g_postRenderOnMain = true;
 using ModuleRenderFn = void (*)(void* module, void* functions);
 ModuleRenderFn g_moduleRenderSolid = nullptr;
-constexpr std::uintptr_t kModuleRenderSolidRva = 0x1AAB50;
 
 std::atomic<std::uint64_t> g_scriptsCalls{0};
 std::atomic<DWORD> g_scriptsFirstThread{0};
+
+// The module's slot 31 loads the script declaration it calls: a
+// `lea rdx,[rip+disp32]` to "void OnRenderSolid(..." among its first bytes.
+bool NamesRenderSolid(const std::uint8_t* code) {
+    static constexpr char kDeclaration[] = "void OnRenderSolid(";
+    for (std::size_t index = 0; index + 7 <= 0x90; ++index) {
+        if (code[index] != 0x48 || code[index + 1] != 0x8D || code[index + 2] != 0x15) continue;
+        std::int32_t displacement = 0;
+        std::memcpy(&displacement, code + index + 3, sizeof(displacement));
+        const auto* const text = reinterpret_cast<const char*>(code + index + 7 + displacement);
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(text, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) continue;
+        if (std::memcmp(text, kDeclaration, sizeof(kDeclaration) - 1) == 0) return true;
+    }
+    return false;
+}
 
 void ModuleRenderSolidDetour(void* module, void* functions) {
     g_scriptsCalls.fetch_add(1, std::memory_order_relaxed);
@@ -280,7 +296,6 @@ SceneCall g_sceneCallStorage{}; // Overlap: the frame in flight's scene call
 bool g_pastSetup = false;
 using SetupFn = void (*)(void* renderer);
 SetupFn g_setup = nullptr;
-constexpr std::uintptr_t kSetupRva = 0x2832A0;
 
 // Render thread: the scene ticket being rendered, kept for the window's end.
 std::uint64_t g_sceneTicketForWindow = 0;
@@ -665,7 +680,6 @@ void FlushDetour(void* graphics) { RouteMethod(g_flush, graphics); }
 using GuiPostSwapFn = void (*)(void* gui);
 GuiPostSwapFn g_guiPostSwap = nullptr;
 void* g_pendingGui = nullptr;
-constexpr std::uintptr_t kGuiPostSwapRva = 0x227860;
 
 void GuiPostSwapDetour(void* gui) {
     if (g_overlap && OnMainThread() &&
@@ -758,9 +772,9 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
         static constexpr std::uint8_t kGuiPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48,
                                                         0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x88,
                                                         0x00, 0x00, 0x00};
-        void* const gui = reinterpret_cast<void*>(
-            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + kGuiPostSwapRva);
-        if (std::memcmp(gui, kGuiPrologue, sizeof(kGuiPrologue)) != 0 ||
+        void* const gui =
+            reinterpret_cast<void*>(addresses::Get(addresses::Name::guiPostSwap));
+        if (gui == nullptr || std::memcmp(gui, kGuiPrologue, sizeof(kGuiPrologue)) != 0 ||
             MH_CreateHook(gui, reinterpret_cast<void*>(&GuiPostSwapDetour),
                           reinterpret_cast<void**>(&g_guiPostSwap)) != MH_OK) {
             log::Write(log::Level::error,
@@ -773,23 +787,28 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
         static constexpr std::uint8_t kSetupPrologue[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20,
                                                           0x48, 0x8B, 0x81, 0x38, 0x04, 0x00,
                                                           0x00};
-        void* const setup = reinterpret_cast<void*>(
-            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + kSetupRva);
-        if (std::memcmp(setup, kSetupPrologue, sizeof(kSetupPrologue)) != 0 ||
+        void* const setup =
+            reinterpret_cast<void*>(addresses::Get(addresses::Name::rendererSetup));
+        if (setup == nullptr || std::memcmp(setup, kSetupPrologue, sizeof(kSetupPrologue)) != 0 ||
             MH_CreateHook(setup, reinterpret_cast<void*>(&SetupDetour),
                           reinterpret_cast<void**>(&g_setup)) != MH_OK) {
             log::Write(log::Level::error,
-                       L"Render thread: cannot hook the renderer setup (0x2832A0); no "
+                       L"Render thread: cannot hook the renderer setup; no "
                        L"release point");
         }
     }
     if (options.skipRenderScripts) {
-        // mov [rsp+10h],rbx; push rdi; sub rsp,50h; cmp byte [rcx+40h],0
-        static constexpr std::uint8_t kPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48,
-                                                     0x83, 0xEC, 0x50, 0x80, 0x79, 0x40, 0x00};
-        void* const target = reinterpret_cast<void*>(
-            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + kModuleRenderSolidRva);
-        if (std::memcmp(target, kPrologue, sizeof(kPrologue)) != 0 ||
+        // cLuxUserModule's iLuxUpdateable vtable (+0x110) slot 31; the build's
+        // compiler differs (Steam's Soma.exe has a stack-cookie prologue), so
+        // it is found through RTTI and checked by the script method it names.
+        void* target = nullptr;
+        for (const rtti::VTable& table : tables) {
+            if (table.name == "cLuxUserModule" && table.offset == 0x110 && table.slots > 31) {
+                target = reinterpret_cast<void**>(table.address)[31];
+                break;
+            }
+        }
+        if (target == nullptr || !NamesRenderSolid(static_cast<const std::uint8_t*>(target)) ||
             MH_CreateHook(target, reinterpret_cast<void*>(&ModuleRenderSolidDetour),
                           reinterpret_cast<void**>(&g_moduleRenderSolid)) != MH_OK) {
             log::Write(log::Level::error,

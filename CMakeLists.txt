@@ -79,6 +79,7 @@ add_library(SomaFpsFix MODULE
     src/pe_image.cpp
     src/render_jobs.cpp
     src/data_watch.cpp
+    src/game_addresses.cpp
     src/container_guard.cpp
     src/lifetime_guard.cpp
     src/time_probe.cpp
@@ -184,7 +185,7 @@ if(BUILD_TESTING)
     target_link_libraries(camera_interpolation_tests PRIVATE soma_portable)
 
     add_executable(visibility_patch_tests tests/visibility_patch_tests.cpp
-        src/visibility_patch.cpp)
+        src/visibility_patch.cpp src/game_addresses.cpp src/logger.cpp)
     target_link_libraries(visibility_patch_tests PRIVATE soma_portable)
 
     add_executable(session_track_tests tests/session_track_tests.cpp)
@@ -237,6 +238,7 @@ if(BUILD_TESTING)
         src/pe_image.cpp
         src/render_jobs.cpp
         src/data_watch.cpp
+        src/game_addresses.cpp
         src/container_guard.cpp
         src/lifetime_guard.cpp
         src/time_probe.cpp
