@@ -201,7 +201,9 @@ LoadResult Load(const std::wstring& path) {
     (void)ReadText(path, L"Probe", L"DataWatch", settings.dataWatch);
     (void)ReadText(path, L"Probe", L"TimeFunctions", settings.timeFunctions);
     if (!ReadBoundedUnsigned(path, L"Probe", L"StallStacksMs", 0, 0, 60000,
-                             settings.stallStacksMs, result.error)) {
+                             settings.stallStacksMs, result.error) ||
+        !ReadBoundedUnsigned(path, L"Probe", L"SlowMessageMs", 0, 0, 60000,
+                             settings.slowMessageMs, result.error)) {
         return result;
     }
     if (!ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||

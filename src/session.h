@@ -68,6 +68,11 @@ void OnTickEnd(const void* camera) noexcept;
 void StartStallProbe(unsigned int thresholdMs, std::uint32_t renderThreadId) noexcept;
 // Main thread, every OnDraw (and at cEngine::Run entry, to name the thread).
 void NoteFrame() noexcept;
+// Slow-message probe ([Probe] SlowMessageMs, development): while the main
+// thread has been inside one updater message longer than that, its stack is
+// sampled once (at most 80 samples per run). Main thread, at each message.
+void NoteMessage(int message, bool begin) noexcept;
+void StartSlowMessageProbe(unsigned int thresholdMs) noexcept;
 // The thread that presents, right before SDL_GL_SwapWindow.
 void BeforePresent() noexcept;
 

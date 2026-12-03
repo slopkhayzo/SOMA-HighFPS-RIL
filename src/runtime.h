@@ -34,6 +34,7 @@ struct Options {
     std::wstring dataWatch;
     std::wstring timeFunctions;
     unsigned int stallStacksMs = 0;
+    unsigned int slowMessageMs = 0;
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;
     unsigned int renderThreadRenderSpin = 50;

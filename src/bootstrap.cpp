@@ -300,6 +300,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         options.dataWatch = loaded.settings.dataWatch;
         options.timeFunctions = loaded.settings.timeFunctions;
         options.stallStacksMs = loaded.settings.stallStacksMs;
+        options.slowMessageMs = loaded.settings.slowMessageMs;
         options.renderThread = loaded.settings.renderThread;
         options.renderThreadMainSpin = loaded.settings.renderThreadMainSpin;
         options.renderThreadRenderSpin = loaded.settings.renderThreadRenderSpin;

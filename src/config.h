@@ -51,6 +51,9 @@ struct Settings {
     // Log the main and render threads' stacks when no frame has started for
     // this many milliseconds (0: off).
     unsigned int stallStacksMs = 0;
+    // Sample the main thread's stack when one updater message runs longer
+    // than this many milliseconds (0: off).
+    unsigned int slowMessageMs = 0;
     // [RenderThread]: the renderer on a thread of its own (development).
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;   // microseconds

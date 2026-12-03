@@ -4898,6 +4898,7 @@ void UpdaterRunMessageDetour(void* const self, const int message,
     const int previousMessage =
         g_updaterMessageContext.exchange(message, std::memory_order_relaxed);
     frame_trace::MessageBegin(message);
+    session::NoteMessage(message, true);
     volatile std::uint8_t* const phase = census::PhaseSink();
     const std::uint8_t outerPhase = *phase;
     *phase = MessagePhase(message);
@@ -4911,6 +4912,7 @@ void UpdaterRunMessageDetour(void* const self, const int message,
     // render until the swap.
     *phase = message == 2 ? kPhaseRender : outerPhase;
     frame_trace::MessageEnd(message);
+    session::NoteMessage(message, false);
     g_updaterMessageContext.store(previousMessage,
                                   std::memory_order_relaxed);
     if (message == 5 && session::Enabled()) {
@@ -6630,6 +6632,7 @@ bool Initialize(const target::RuntimeMappings& mappings,
         }
     }
     session::StartStallProbe(options.stallStacksMs, renderthread::ThreadId());
+    session::StartSlowMessageProbe(options.slowMessageMs);
     const MH_STATUS enableStatus = MH_EnableHook(MH_ALL_HOOKS);
     if (enableStatus != MH_OK) {
         error = HookError(L"MH_EnableHook", enableStatus);

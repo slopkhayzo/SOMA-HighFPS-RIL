@@ -5,6 +5,8 @@
 #include "session_track.h"
 
 #include <Windows.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 #include <TlHelp32.h>
 #include <MinHook.h>
 
@@ -721,6 +723,37 @@ DWORD WINAPI StallMain(void*) {
     }
 }
 
+// ---- slow-message probe ----------------------------------------------------
+std::atomic<int> g_slowMessage{-1};          // message the main thread is in, -1: none
+std::atomic<std::uint64_t> g_slowMessageSerial{0};
+std::atomic<double> g_slowMessageStart{0.0};
+unsigned int g_slowThresholdMs = 0;
+
+DWORD WINAPI SlowMessageMain(void*) {
+    timeBeginPeriod(1);
+    std::uint64_t sampledSerial = 0;
+    int samples = 0;
+    for (;;) {
+        Sleep(1);
+        if (samples >= 80) continue;
+        const int message = g_slowMessage.load(std::memory_order_acquire);
+        if (message < 0) continue;
+        const std::uint64_t serial = g_slowMessageSerial.load(std::memory_order_acquire);
+        if (serial == sampledSerial) continue;
+        const double elapsed =
+            (Now() - g_slowMessageStart.load(std::memory_order_relaxed)) * 1000.0;
+        if (elapsed < g_slowThresholdMs) continue;
+        const DWORD main = g_stallMainThread.load(std::memory_order_relaxed);
+        if (main == 0) continue;
+        sampledSerial = serial;
+        ++samples;
+        log::Write(log::Level::warning,
+                   L"Slow message: updater message " + std::to_wstring(message) + L" running " +
+                       std::to_wstring(static_cast<int>(elapsed)) + L" ms; main stack follows");
+        LogStack(main, L"main (slow message)");
+    }
+}
+
 DWORD WINAPI WatchdogMain(void*) {
     std::int32_t lastTick = -2;
     double lastChange = 0.0;
@@ -1296,6 +1329,26 @@ void NoteFrame() noexcept {
         g_stallMainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
     }
     g_stallFrames.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteMessage(const int message, const bool begin) noexcept {
+    if (g_slowThresholdMs == 0) return;
+    if (begin) {
+        g_slowMessageStart.store(Now(), std::memory_order_relaxed);
+        g_slowMessageSerial.fetch_add(1, std::memory_order_release);
+        g_slowMessage.store(message, std::memory_order_release);
+    } else {
+        g_slowMessage.store(-1, std::memory_order_release);
+    }
+}
+
+void StartSlowMessageProbe(const unsigned int thresholdMs) noexcept {
+    if (thresholdMs == 0) return;
+    g_slowThresholdMs = thresholdMs;
+    const HANDLE thread = CreateThread(nullptr, 0, &SlowMessageMain, nullptr, 0, nullptr);
+    if (thread != nullptr) CloseHandle(thread);
+    log::Write(log::Level::info, L"Slow-message probe on: main stack when an updater message "
+                                 L"runs over " + std::to_wstring(thresholdMs) + L" ms");
 }
 
 } // namespace soma::session
