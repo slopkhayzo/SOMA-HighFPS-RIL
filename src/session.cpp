@@ -212,6 +212,9 @@ std::vector<std::uint8_t> g_holdDown;
 std::wstring g_result = L"incomplete";
 
 double Now() {
+    // The probes run without a session too (free play), before or without
+    // Install: the frequency is read on first use.
+    if (g_frequency.QuadPart == 0) QueryPerformanceFrequency(&g_frequency);
     LARGE_INTEGER counter{};
     QueryPerformanceCounter(&counter);
     return static_cast<double>(counter.QuadPart) / static_cast<double>(g_frequency.QuadPart);
