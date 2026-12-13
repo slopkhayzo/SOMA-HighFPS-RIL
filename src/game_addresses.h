@@ -29,6 +29,7 @@ enum class Name {
     visibilityLuxTest,      // Lux rendered-last-frame test (site at +0xB)
     containerManagerUpdate, // cRenderableContainer_Manager slot 20
     containerMovedInsert,   // cRenderableContainer_Manager +0x10 slot 1
+    wantUpdate,             // cLogicTimer::WantUpdate (is a tick due?)
     count,
 };
 

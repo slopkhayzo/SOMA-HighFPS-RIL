@@ -69,6 +69,9 @@ struct Stats {
     std::uint64_t released = 0;        // frames released at the end of setup
     std::uint64_t frameWaits = 0;      // WaitForFrame calls that waited
     double frameWaitMs = 0.0;
+    std::uint64_t dueWaits = 0;        // tick decisions held for the frame in flight
+    std::uint64_t dueTicks = 0;        // ... in which a tick fell due: it ran on time
+    double dueWaitMs = 0.0;
     std::uint64_t guiDeferred = 0;     // cGui post-swap handlers deferred
     double waitMs = 0.0;            // main: waiting for handed-over calls
     double renderMs = 0.0;          // render thread: cScene::Render

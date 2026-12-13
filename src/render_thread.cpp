@@ -11,6 +11,7 @@
 #include <MinHook.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -260,6 +261,99 @@ void WaitForRelease(std::uint64_t ticket) {
         }
         g_mainSleeping.store(false, std::memory_order_relaxed);
     }
+}
+
+// Overlap: cEngine::Run's question "is a tick due?" (cLogicTimer::WantUpdate).
+// Stock asks it right before it draws. With a frame in flight, OnDraw waits
+// for that frame first, so a tick falling due during the wait would be missed
+// for a frame: the picture stops at the newest tick (alpha clamped to 1) and
+// jumps in the next one. So the wait is done here: until the tick is due (it
+// then runs on time, next to the frame in flight) or the frame is done.
+using WantUpdateFn = bool (*)(void* timer, int minimumUpdates);
+using EngineClockFn = std::uint64_t (*)();
+WantUpdateFn g_wantUpdate = nullptr;
+EngineClockFn g_engineClock = nullptr; // microseconds
+HANDLE g_dueTimer = nullptr;           // high resolution; nullptr: milliseconds
+std::atomic<std::uint64_t> g_dueWaits{0};
+std::atomic<std::uint64_t> g_dueTicks{0};
+std::atomic<std::uint64_t> g_dueWaitTicks{0};
+
+bool OnMainThread() noexcept;
+
+bool FrameInFlight() noexcept {
+    return g_completed.load(std::memory_order_acquire) < g_frameTicket;
+}
+
+// The next tick's time, engine microseconds (cLogicTimer +0).
+std::uint64_t Deadline(const void* timer) noexcept {
+    std::uint64_t deadline = 0;
+    std::memcpy(&deadline, timer, sizeof(deadline));
+    return deadline;
+}
+
+// Main thread: until no frame is in flight or the engine clock is at
+// `deadline`.
+void WaitForFrameOrDeadline(std::uint64_t deadline) {
+    const std::uint64_t spinEnd = Now() + g_mainSpinTicks;
+    while (FrameInFlight()) {
+        const std::uint64_t now = g_engineClock();
+        if (now >= deadline) return;
+        if (Now() < spinEnd) {
+            _mm_pause();
+            continue;
+        }
+        const std::uint64_t remaining = deadline - now;
+        HANDLE handles[2]{g_wakeMain, g_dueTimer};
+        DWORD count = 1;
+        DWORD timeout = static_cast<DWORD>(std::min<std::uint64_t>(remaining / 1000, 1000)) + 1;
+        if (g_dueTimer != nullptr) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(std::min<std::uint64_t>(remaining, 1'000'000)) * 10;
+            if (SetWaitableTimer(g_dueTimer, &due, 0, nullptr, nullptr, FALSE)) count = 2;
+        }
+        g_mainSleeping.store(true, std::memory_order_seq_cst);
+        if (g_completed.load(std::memory_order_seq_cst) < g_frameTicket &&
+            MsgWaitForMultipleObjectsEx(count, handles, timeout, QS_SENDMESSAGE, 0) ==
+                WAIT_OBJECT_0 + count) {
+            MSG message;
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        g_mainSleeping.store(false, std::memory_order_relaxed);
+    }
+}
+
+bool WantUpdateDetour(void* timer, int minimumUpdates) {
+    if (g_wantUpdate(timer, minimumUpdates)) return true;
+    if (!g_overlap || !OnMainThread() || !FrameInFlight()) return false;
+    // Refused although due: the engine's catch-up limit for this pass.
+    if (g_engineClock() >= Deadline(timer)) return false;
+    const std::uint64_t begin = Now();
+    WaitForFrameOrDeadline(Deadline(timer));
+    const std::uint64_t waited = Now() - begin;
+    frame_trace::AddWait(static_cast<std::int64_t>(waited));
+    Add(g_dueWaits, 1);
+    Add(g_dueWaitTicks, waited);
+    const bool due = g_wantUpdate(timer, minimumUpdates);
+    if (due) Add(g_dueTicks, 1);
+    return due;
+}
+
+// `call rel32` to the engine's microsecond clock at +0x19, then
+// `mov r8,[rbx]`, the deadline it is compared with.
+bool HookWantUpdate() {
+    auto* const code = reinterpret_cast<std::uint8_t*>(addresses::Get(addresses::Name::wantUpdate));
+    static constexpr std::uint8_t kLoadDeadline[] = {0x4C, 0x8B, 0x03};
+    if (code == nullptr || code[0x19] != 0xE8 ||
+        std::memcmp(code + 0x1E, kLoadDeadline, sizeof(kLoadDeadline)) != 0) {
+        return false;
+    }
+    std::int32_t displacement = 0;
+    std::memcpy(&displacement, code + 0x1A, sizeof(displacement));
+    g_engineClock = reinterpret_cast<EngineClockFn>(code + 0x1E + displacement);
+    g_dueTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_ALL_ACCESS);
+    return MH_CreateHook(code, reinterpret_cast<void*>(&WantUpdateDetour),
+                         reinterpret_cast<void**>(&g_wantUpdate)) == MH_OK;
 }
 
 std::uint64_t Post(Work work, void* argument) {
@@ -766,7 +860,11 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
     }
     g_postRenderOnMain = options.postRenderOnMain;
     g_overlap = options.overlap;
-    g_overlapCulling = options.overlap && options.overlapCulling;
+    if (g_overlap && !HookWantUpdate()) {
+        log::Write(log::Level::error,
+                   L"Render thread: cannot hook the engine's tick decision; frames stay serial");
+        g_overlap = false;
+    }
     if (g_overlap) {
         // mov [rsp+8],rbx; push rdi; sub rsp,20h; mov rax,[rcx+88h]
         static constexpr std::uint8_t kGuiPrologue[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48,
@@ -782,6 +880,7 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
             g_overlap = false;
         }
     }
+    g_overlapCulling = g_overlap && options.overlapCulling;
     {
         // push rdi; sub rsp,20h; mov rax,[rcx+438h]
         static constexpr std::uint8_t kSetupPrologue[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20,
@@ -969,14 +1068,15 @@ void Stop() noexcept {
     g_mode.store(Mode::stopped, std::memory_order_relaxed);
     g_guards.State().armed = 0;
     const Stats stats = Read();
-    wchar_t text[640]{};
+    wchar_t text[800]{};
     _snwprintf_s(text, _countof(text), _TRUNCATE,
                  L"Render thread stopped: %llu frames handed over, %llu serial, %llu context moves "
                  L"to it and %llu back, %llu guarded calls, %llu fences; waiting %.1f ms, "
                  L"rendering %.1f ms, switching %.1f ms; PostRender on the main thread %llu, "
                  L"OnRenderSolid scripts skipped %llu of %llu (first caller thread %lu, render thread %lu); "
                  L"overlap: %llu frames released at setup end, %llu frame waits (%.1f ms), "
-                 L"%llu GUI clears deferred, %llu container-window waits (%.1f ms)",
+                 L"%llu GUI clears deferred, %llu container-window waits (%.1f ms), "
+                 L"%llu tick decisions held (%.1f ms), %llu ticks started on time in them",
                  static_cast<unsigned long long>(stats.frames),
                  static_cast<unsigned long long>(stats.serialFrames),
                  static_cast<unsigned long long>(stats.toRender),
@@ -992,7 +1092,9 @@ void Stop() noexcept {
                  static_cast<unsigned long long>(stats.frameWaits), stats.frameWaitMs,
                  static_cast<unsigned long long>(stats.guiDeferred),
                  static_cast<unsigned long long>(g_windowWaits.load()),
-                 static_cast<double>(g_windowWaitTicks.load()) / g_ticksPerMs);
+                 static_cast<double>(g_windowWaitTicks.load()) / g_ticksPerMs,
+                 static_cast<unsigned long long>(stats.dueWaits), stats.dueWaitMs,
+                 static_cast<unsigned long long>(stats.dueTicks));
     log::Write(log::Level::info, text);
 }
 
@@ -1013,7 +1115,10 @@ Stats Read() noexcept {
     stats.frameWaitMs =
         static_cast<double>(g_frameWaitTicks.load(std::memory_order_relaxed)) / g_ticksPerMs;
     stats.guiDeferred = g_guiDeferred.load(std::memory_order_relaxed);
+    stats.dueWaits = g_dueWaits.load(std::memory_order_relaxed);
+    stats.dueTicks = g_dueTicks.load(std::memory_order_relaxed);
     const double perMs = g_ticksPerMs > 0.0 ? g_ticksPerMs : 1.0;
+    stats.dueWaitMs = static_cast<double>(g_dueWaitTicks.load(std::memory_order_relaxed)) / perMs;
     stats.waitMs = static_cast<double>(g_waitTicks.load(std::memory_order_relaxed)) / perMs;
     stats.renderMs = static_cast<double>(g_renderTicks.load(std::memory_order_relaxed)) / perMs;
     stats.switchMs = static_cast<double>(g_switchTicks.load(std::memory_order_relaxed)) / perMs;
