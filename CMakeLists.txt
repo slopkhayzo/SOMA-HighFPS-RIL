@@ -82,6 +82,7 @@ add_library(SomaFpsFix MODULE
     src/game_addresses.cpp
     src/container_guard.cpp
     src/lifetime_guard.cpp
+    src/newton_sort_fix.cpp
     src/time_probe.cpp
     src/visibility_patch.cpp
     src/render_thread.cpp
@@ -188,6 +189,14 @@ if(BUILD_TESTING)
         src/visibility_patch.cpp src/game_addresses.cpp src/logger.cpp)
     target_link_libraries(visibility_patch_tests PRIVATE soma_portable)
 
+    # Needs the game's newton.dll, so it is run by hand, not by CTest.
+    add_executable(newton_sort_stress tests/newton_sort_stress.cpp
+        src/newton_sort_fix.cpp)
+    target_include_directories(newton_sort_stress PRIVATE src)
+    target_compile_definitions(newton_sort_stress PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(newton_sort_stress PRIVATE soma_portable)
+
     add_executable(session_track_tests tests/session_track_tests.cpp)
     target_link_libraries(session_track_tests PRIVATE soma_portable)
     add_executable(frame_cadence_tests tests/frame_cadence_tests.cpp)
@@ -241,6 +250,7 @@ if(BUILD_TESTING)
         src/game_addresses.cpp
         src/container_guard.cpp
         src/lifetime_guard.cpp
+        src/newton_sort_fix.cpp
         src/time_probe.cpp
         src/visibility_patch.cpp
         src/render_thread.cpp
@@ -269,6 +279,7 @@ if(BUILD_TESTING)
             frame_cadence_tests
             session_track_tests
             visibility_patch_tests
+            newton_sort_stress
             hands_mapping_tests
             mouse_look_preview_tests
             gui_mouse_mapping_tests

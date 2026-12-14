@@ -18,6 +18,7 @@
 #include "container_guard.h"
 #include "render_jobs.h"
 #include "time_probe.h"
+#include "newton_sort_fix.h"
 #include "visibility_patch.h"
 #include "render_thread.h"
 #include "session.h"
@@ -240,6 +241,7 @@ std::atomic<std::uint64_t> g_preReleasePoses{0};
 std::atomic<std::uint64_t> g_deletionsSeen{0};
 bool g_captureOnlyPass = false;
 bool g_overlapCullingActive = false;
+bool g_physicsFreezeFix = false;
 // Stage 1 probe: RIL work on the render thread after the renderer setup
 // (the release point), where it would overlap the next tick.
 std::atomic<std::uint64_t> g_stageModelCalls[2]{};
@@ -5904,6 +5906,13 @@ void ReportHandsTelemetry() {
 void FinishTelemetry() {
     // The context comes back to the main thread for the engine's shutdown.
     renderthread::Stop();
+    if (g_physicsFreezeFix) {
+        const newtonfix::Stats stats = newtonfix::Read();
+        log::Write(log::Level::info,
+                   L"Physics freeze fix: ray casts sorted " + std::to_wstring(stats.sorts) +
+                       L" lists; " + std::to_wstring(stats.averted) +
+                       L" times a second thread had come to sort the same one.");
+    }
     {
         const lifetimes::Stats stats = lifetimes::Read();
         if (stats.vtables != 0) {
@@ -6588,6 +6597,18 @@ bool Initialize(const target::RuntimeMappings& mappings,
                            L" vtable slots, " + std::to_wstring(stats.glSlots) +
                            L" GL imports, " + std::to_wstring(stats.glewVariables) +
                            L" GLEW variables.");
+        }
+    }
+    if (options.physicsFreezeFix) {
+        std::wstring newtonError;
+        if (!newtonfix::Install(GetModuleHandleW(L"Newton.dll"), newtonError)) {
+            log::Write(log::Level::error,
+                       L"Physics freeze fix not installed: " + newtonError);
+        } else {
+            g_physicsFreezeFix = true;
+            log::Write(log::Level::info,
+                       L"Physics freeze fix installed: ray casts on several threads sort a "
+                       L"broadphase list one at a time.");
         }
     }
     if (options.renderThreadVisibilityPatch) {

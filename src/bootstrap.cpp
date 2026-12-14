@@ -295,6 +295,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
             loaded.settings.healthReports};
         options.session = loaded.settings.session;
         options.frameTraceFile = loaded.settings.frameTraceFile;
+        options.physicsFreezeFix = loaded.settings.physicsFreezeFix;
         options.census = loaded.settings.census;
         options.censusExclude = loaded.settings.censusExclude;
         options.dataWatch = loaded.settings.dataWatch;

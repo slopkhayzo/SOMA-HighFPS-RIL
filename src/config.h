@@ -54,6 +54,9 @@ struct Settings {
     // Sample the main thread's stack when one updater message runs longer
     // than this many milliseconds (0: off).
     unsigned int slowMessageMs = 0;
+    // The game's freeze in newton.dll (two physics jobs sorting one list):
+    // newton_sort_fix.h.
+    bool physicsFreezeFix = true;
     // [RenderThread]: the renderer on a thread of its own (development).
     bool renderThread = false;
     unsigned int renderThreadMainSpin = 50;   // microseconds

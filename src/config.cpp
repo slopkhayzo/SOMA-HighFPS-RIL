@@ -206,7 +206,9 @@ LoadResult Load(const std::wstring& path) {
                              settings.slowMessageMs, result.error)) {
         return result;
     }
-    if (!ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||
+    if (!ReadBool(path, L"Features", L"PhysicsFreezeFix", true, settings.physicsFreezeFix,
+                  result.error) ||
+        !ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||
         !ReadBool(path, L"RenderThread", L"Enabled", false, settings.renderThread,
                   result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"MainSpinMicroseconds", 50, 0, 20000,

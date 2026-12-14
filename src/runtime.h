@@ -42,6 +42,9 @@ struct Options {
     bool renderThreadCameraCopies = false;
     bool renderThreadCameraCopiesVerify = false;
     bool renderThreadPaletteCopies = false;
+    // The game's freeze in newton.dll (two physics jobs sorting one list):
+    // newton_sort_fix.h.
+    bool physicsFreezeFix = false;
     bool renderThreadVisibilityPatch = false;
     bool renderThreadPostRenderOnMain = true;
     bool renderThreadLifetimeGuard = true;
