@@ -246,6 +246,19 @@ std::uintptr_t VtableSlot(std::uintptr_t vtableRva, std::size_t slot) {
 }
 
 // Reads a live game object that may have been freed; never faults.
+// RtlVirtualUnwind on a copied stack: a frame register that points outside
+// the copy faults instead of being read.
+bool SafeUnwind(DWORD64 imageBase, PRUNTIME_FUNCTION function, CONTEXT& context,
+                PVOID& handlerData, DWORD64& establisher) noexcept {
+    __try {
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context,
+                         &handlerData, &establisher, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool SafeCopy(void* destination, const void* source, std::size_t size) noexcept {
     __try {
         std::memcpy(destination, source, size);
@@ -656,36 +669,72 @@ std::wstring Frame(DWORD64 address) {
     return text.str();
 }
 
+// While the thread is suspended only its registers and the top of its stack
+// are copied (no allocation, no loader call: the thread may hold the heap or
+// loader lock, and waiting for it would hang the game). The unwinding runs on
+// the copy after the thread is resumed.
 void LogStack(DWORD threadId, const wchar_t* label) {
+    constexpr std::size_t kCopy = 64 * 1024;
+    constexpr std::size_t kPage = 4096;
+    constexpr int kDepth = 40;
+    std::vector<std::uint8_t> copy(kCopy);
+    std::array<DWORD64, kDepth> frames{};
+    int count = 0;
     HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
                                    THREAD_QUERY_INFORMATION, FALSE, threadId);
     if (thread == nullptr) return;
-    std::wostringstream line;
-    line << L"Watchdog: " << label << L" thread " << threadId << L":";
+    CONTEXT context{};
+    context.ContextFlags = CONTEXT_FULL;
+    DWORD64 low = 0;
+    std::size_t copied = 0;
+    bool captured = false;
     if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
-        CONTEXT context{};
-        context.ContextFlags = CONTEXT_FULL;
         if (GetThreadContext(thread, &context)) {
-            for (int depth = 0; depth < 40 && context.Rip != 0; ++depth) {
-                line << L" " << Frame(context.Rip);
-                DWORD64 imageBase = 0;
-                PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
-                if (function == nullptr) {
-                    DWORD64 next = 0;
-                    if (!SafeCopy(&next, reinterpret_cast<const void*>(context.Rsp), sizeof(next))) break;
-                    context.Rip = next;
-                    context.Rsp += 8;
-                } else {
-                    PVOID handlerData = nullptr;
-                    DWORD64 establisher = 0;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context,
-                                     &handlerData, &establisher, nullptr);
+            captured = true;
+            low = context.Rsp;
+            // Page by page up to the first unreadable one (the stack's end).
+            while (copied < kCopy) {
+                const std::size_t chunk =
+                    std::min<std::size_t>(kPage - ((low + copied) % kPage), kCopy - copied);
+                if (!SafeCopy(copy.data() + copied,
+                              reinterpret_cast<const void*>(low + copied), chunk)) {
+                    break;
                 }
+                copied += chunk;
             }
         }
         ResumeThread(thread);
     }
     CloseHandle(thread);
+    if (captured) {
+        const auto base = reinterpret_cast<DWORD64>(copy.data());
+        const auto toCopy = [&](DWORD64& value) {
+            if (value >= low && value < low + copied) value = base + (value - low);
+        };
+        const auto inCopy = [&](DWORD64 value, std::size_t size) {
+            return value >= base && value + size <= base + copied;
+        };
+        toCopy(context.Rsp);
+        while (count < kDepth && context.Rip != 0) {
+            frames[count++] = context.Rip;
+            toCopy(context.Rbp);
+            if (!inCopy(context.Rsp, 8)) break;
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+            if (function == nullptr) {
+                context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+                context.Rsp += 8;
+            } else {
+                PVOID handlerData = nullptr;
+                DWORD64 establisher = 0;
+                if (!SafeUnwind(imageBase, function, context, handlerData, establisher)) break;
+            }
+            toCopy(context.Rsp);
+        }
+    }
+    std::wostringstream line;
+    line << L"Watchdog: " << label << L" thread " << threadId << L":";
+    for (int index = 0; index < count; ++index) line << L" " << Frame(frames[index]);
     log::Write(log::Level::error, line.str());
 }
 

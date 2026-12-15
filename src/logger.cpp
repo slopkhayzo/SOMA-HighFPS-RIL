@@ -74,12 +74,11 @@ void SetDiagnosticsEnabled(const bool enabled) {
 }
 
 void Write(const Level level, const std::wstring_view message) {
-    AcquireSRWLockExclusive(&g_lock);
-    if (level == Level::debug && !g_diagnosticsEnabled) {
-        ReleaseSRWLockExclusive(&g_lock);
-        return;
-    }
-
+    // Formatted outside the lock. Nothing that can block for long runs under
+    // it: no flush to disk per line (the OS has the data once WriteFile
+    // returns, a crash of the game loses nothing), and debug output only to
+    // an attached debugger (OutputDebugString can wait seconds for another
+    // program that listens to it).
     SYSTEMTIME time{};
     GetLocalTime(&time);
     std::array<wchar_t, 64> prefix{};
@@ -87,22 +86,23 @@ void Write(const Level level, const std::wstring_view message) {
                  L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] [%s] ",
                  time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
                  time.wSecond, time.wMilliseconds, LevelName(level));
-
     std::wstring line(prefix.data());
     line.append(message);
     line.append(L"\r\n");
-    OutputDebugStringW(line.c_str());
+    const std::string utf8 = ToUtf8(line);
 
-    if (g_file != INVALID_HANDLE_VALUE) {
-        const std::string utf8 = ToUtf8(line);
-        if (!utf8.empty()) {
-            DWORD written = 0;
-            (void)WriteFile(g_file, utf8.data(), static_cast<DWORD>(utf8.size()),
-                            &written, nullptr);
-            (void)FlushFileBuffers(g_file);
-        }
+    AcquireSRWLockExclusive(&g_lock);
+    if (level == Level::debug && !g_diagnosticsEnabled) {
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+    if (g_file != INVALID_HANDLE_VALUE && !utf8.empty()) {
+        DWORD written = 0;
+        (void)WriteFile(g_file, utf8.data(), static_cast<DWORD>(utf8.size()), &written,
+                        nullptr);
     }
     ReleaseSRWLockExclusive(&g_lock);
+    if (IsDebuggerPresent()) OutputDebugStringW(line.c_str());
 }
 
 } // namespace soma::log
