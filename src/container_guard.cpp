@@ -71,6 +71,8 @@ std::atomic<std::uint64_t> g_waits{0};
 std::atomic<std::uint64_t> g_waitTicks{0};
 std::atomic<std::uint64_t> g_queriesInWindow{0};
 std::atomic<std::uint64_t> g_mainUpdates{0};
+std::atomic<std::uint64_t> g_lateSkipped{0};
+bool g_reportedLate = false; // render thread
 // Per guard thunk (main thread only): waits and their time; callers that
 // waited (return address -> count), a small open table.
 std::vector<std::uint64_t> g_guardWaitCount;
@@ -165,6 +167,15 @@ void ManagerUpdateDetour(void* self) {
     const DWORD thread = GetCurrentThreadId();
     if (thread == g_mainThread) {
         Add(g_mainUpdates, 1); // reached through UpdateContainer, already guarded
+    } else if (thread == g_renderThread && g_hooks.lateUpdate != nullptr && g_hooks.lateUpdate()) {
+        Add(g_lateSkipped, 1);
+        if (!g_reportedLate) {
+            g_reportedLate = true;
+            log::Write(log::Level::warning,
+                       L"Container guard: a container update came after the main thread was "
+                       L"released; skipped (the main thread may be changing the containers)");
+        }
+        return;
     }
     g_managerUpdate(self);
     if (thread == g_renderThread) {
@@ -258,11 +269,17 @@ bool Install(const pe::Image& image, const std::uint32_t mainThreadId,
         error = L"cannot patch the container manager's vtables";
         return false;
     }
-    log::Write(log::Level::info,
-               L"Container guard: the render thread's container update releases the main "
-               L"thread; " + std::to_wstring(targets.size()) +
-                   L" container methods wait for Setup's end, moved objects are held until "
-                   L"then");
+    if (hooks.releasesEarly) {
+        log::Write(log::Level::info,
+                   L"Container guard: the render thread's container update releases the main "
+                   L"thread; " + std::to_wstring(targets.size()) +
+                       L" container methods wait for the renderer's setup (and a reflection "
+                       L"pass's) to end, moved objects are held until then");
+    } else {
+        log::Write(log::Level::info,
+                   L"Container guard: render-thread container updates after the main "
+                   L"thread's release are skipped");
+    }
     return true;
 }
 
@@ -307,7 +324,8 @@ void Report() {
                L"Container guard: held during windows: " +
                    std::to_wstring(g_deferredCount.load()) + L" moved objects, " +
                    std::to_wstring(g_changedDeferred.load()) + L" state changes; " +
-                   std::to_wstring(g_applied.load()) + L" applied afterwards");
+                   std::to_wstring(g_applied.load()) + L" applied afterwards; " +
+                   std::to_wstring(g_lateSkipped.load()) + L" late updates skipped");
     std::vector<CallerCount> callers;
     for (const CallerCount& entry : g_callers) {
         if (entry.caller != 0) callers.push_back(entry);
@@ -334,6 +352,7 @@ Stats Read() {
     stats.waitTicks = g_waitTicks.load(std::memory_order_relaxed);
     stats.queriesInWindow = g_queriesInWindow.load(std::memory_order_relaxed);
     stats.mainUpdates = g_mainUpdates.load(std::memory_order_relaxed);
+    stats.lateSkipped = g_lateSkipped.load(std::memory_order_relaxed);
     return stats;
 }
 

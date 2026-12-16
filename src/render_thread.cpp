@@ -405,23 +405,76 @@ void Release() {
     if (g_mainSleeping.exchange(false, std::memory_order_seq_cst)) SetEvent(g_wakeMain);
 }
 
-void SetupDetour(void* renderer) {
-    g_setup(renderer);
-    if (g_renderThread == 0 || GetCurrentThreadId() != g_renderThread) return;
+// Planar reflections. After its setup, cRendererDeferred's render calls its
+// reflection pass (GOG 0x3F2790, Steam 0x3FA600, called at Steam 0x289888): when
+// the settings at renderer+0x438 have reflections on (+0x7C) and the plane is
+// in view, it renders the world again through the same renderer, with its
+// own container update, culling and setup. That nested pass must not overlap
+// the main thread's container changes either: a frame that may have one keeps
+// the main thread held (or the container window open) until the reflection
+// pass's setup has ended, or until the pass returns.
+using ReflectionFn = bool (*)(void* renderer, void* reflection);
+ReflectionFn g_reflection = nullptr;
+int g_reflectionDepth = 0;        // render thread: inside the reflection pass
+bool g_windowClosed = false;      // render thread: this scene's window has closed
+bool g_inScene = false;           // render thread: inside RunScene
+std::atomic<std::uint64_t> g_reflectionHolds{0};  // frames whose release waited for it
+std::atomic<std::uint64_t> g_reflectionSetups{0}; // reflection passes that reached setup
+
+constexpr std::size_t kRendererSettings = 0x438;
+constexpr std::size_t kSettingsReflection = 0x7C;
+
+bool ReflectionMayRun(void* renderer) {
+    if (g_reflection == nullptr) return false;
+    const auto* settings = *reinterpret_cast<const std::uint8_t* const*>(
+        static_cast<const std::uint8_t*>(renderer) + kRendererSettings);
+    return settings == nullptr || settings[kSettingsReflection] != 0;
+}
+
+// Render thread: the main thread runs again and the container window closes.
+void CloseWindow() {
     g_pastSetup = true;
-    // Stage 1: the scene's culling and render lists are done; what follows
-    // reads them and the GPU. Stage 1b released earlier: this closes the
-    // container window.
     Release();
     if (g_sceneTicketForWindow != 0) {
         g_setupDone.store(g_sceneTicketForWindow, std::memory_order_seq_cst);
         g_sceneTicketForWindow = 0;
+        g_windowClosed = true;
         if (g_mainSleeping.exchange(false, std::memory_order_seq_cst)) SetEvent(g_wakeMain);
     }
 }
 
+void SetupDetour(void* renderer) {
+    g_setup(renderer);
+    if (g_renderThread == 0 || GetCurrentThreadId() != g_renderThread) return;
+    if (g_reflectionDepth > 0) {
+        g_reflectionSetups.fetch_add(1, std::memory_order_relaxed);
+    } else if (g_overlap && g_sceneTicketForWindow != 0 && ReflectionMayRun(renderer)) {
+        // A reflection pass may follow: the release waits for it.
+        g_reflectionHolds.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Stage 1: the scene's culling and render lists are done; what follows
+    // reads them and the GPU. Stage 1b released earlier: this closes the
+    // container window.
+    CloseWindow();
+}
+
+bool ReflectionDetour(void* renderer, void* reflection) {
+    if (!g_overlap || g_renderThread == 0 || GetCurrentThreadId() != g_renderThread) {
+        return g_reflection(renderer, reflection);
+    }
+    ++g_reflectionDepth;
+    const bool result = g_reflection(renderer, reflection);
+    --g_reflectionDepth;
+    // Not drawn (out of view) or done: nothing more reads the containers.
+    if (g_reflectionDepth == 0) CloseWindow();
+    return result;
+}
+
 void RunScene(void* argument) {
     g_pastSetup = false;
+    g_windowClosed = false;
+    g_inScene = true;
     const auto& call = *static_cast<const SceneCall*>(argument);
     g_runningSceneTicket = call.ticket;
     g_sceneTicketForWindow = call.ticket;
@@ -433,10 +486,12 @@ void RunScene(void* argument) {
     const std::uint64_t begin = Now();
     g_sceneRender(call.scene, call.frameTime, call.flags);
     frame_trace::SceneDone(static_cast<std::int64_t>(Now() - begin));
+    g_inScene = false;
     g_runningSceneTicket = 0;
     g_releasedNow = false;
     if (g_sceneTicketForWindow != 0) {
-        // No setup ran (no world): the window closes with the scene.
+        // No setup ran (no world), or it waited for a reflection pass that
+        // never came: the window closes with the scene.
         g_setupDone.store(g_sceneTicketForWindow, std::memory_order_seq_cst);
         g_sceneTicketForWindow = 0;
     }
@@ -880,7 +935,6 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
             g_overlap = false;
         }
     }
-    g_overlapCulling = g_overlap && options.overlapCulling;
     {
         // push rdi; sub rsp,20h; mov rax,[rcx+438h]
         static constexpr std::uint8_t kSetupPrologue[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x20,
@@ -896,6 +950,26 @@ bool Install(std::uintptr_t sceneRender, const Options& options, std::wstring& e
                        L"release point");
         }
     }
+    if (g_overlap) {
+        // mov [rsp+8],rbx; push rdi; sub rsp,20h; mov rax,[rcx+438h]; mov rdi,rdx;
+        // mov rbx,rcx; cmp byte [rax+7Ch],0
+        static constexpr std::uint8_t kReflectionPrologue[] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x38,
+            0x04, 0x00, 0x00, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9, 0x80, 0x78, 0x7C, 0x00};
+        void* const reflection =
+            reinterpret_cast<void*>(addresses::Get(addresses::Name::rendererReflection));
+        if (reflection == nullptr ||
+            std::memcmp(reflection, kReflectionPrologue, sizeof(kReflectionPrologue)) != 0 ||
+            MH_CreateHook(reflection, reinterpret_cast<void*>(&ReflectionDetour),
+                          reinterpret_cast<void**>(&g_reflection)) != MH_OK) {
+            g_reflection = nullptr;
+            log::Write(log::Level::error,
+                       L"Render thread: cannot hook the renderer's reflection pass; frames "
+                       L"stay serial");
+            g_overlap = false;
+        }
+    }
+    g_overlapCulling = g_overlap && options.overlapCulling;
     if (options.skipRenderScripts) {
         // cLuxUserModule's iLuxUpdateable vtable (+0x110) slot 31; the build's
         // compiler differs (Steam's Soma.exe has a stack-cookie prologue), so
@@ -1027,6 +1101,11 @@ void ContainersUpdated() noexcept {
     Release();
 }
 
+bool LateContainerUpdate() noexcept {
+    return g_overlap && g_renderThread != 0 && GetCurrentThreadId() == g_renderThread &&
+           g_inScene && g_windowClosed;
+}
+
 bool PastSetup() noexcept {
     return g_renderThread != 0 && GetCurrentThreadId() == g_renderThread && g_pastSetup;
 }
@@ -1068,7 +1147,7 @@ void Stop() noexcept {
     g_mode.store(Mode::stopped, std::memory_order_relaxed);
     g_guards.State().armed = 0;
     const Stats stats = Read();
-    wchar_t text[800]{};
+    wchar_t text[1000]{};
     _snwprintf_s(text, _countof(text), _TRUNCATE,
                  L"Render thread stopped: %llu frames handed over, %llu serial, %llu context moves "
                  L"to it and %llu back, %llu guarded calls, %llu fences; waiting %.1f ms, "
@@ -1076,7 +1155,8 @@ void Stop() noexcept {
                  L"OnRenderSolid scripts skipped %llu of %llu (first caller thread %lu, render thread %lu); "
                  L"overlap: %llu frames released at setup end, %llu frame waits (%.1f ms), "
                  L"%llu GUI clears deferred, %llu container-window waits (%.1f ms), "
-                 L"%llu tick decisions held (%.1f ms), %llu ticks started on time in them",
+                 L"%llu tick decisions held (%.1f ms), %llu ticks started on time in them; "
+                 L"%llu releases held for a reflection pass, %llu reflection setups",
                  static_cast<unsigned long long>(stats.frames),
                  static_cast<unsigned long long>(stats.serialFrames),
                  static_cast<unsigned long long>(stats.toRender),
@@ -1094,7 +1174,9 @@ void Stop() noexcept {
                  static_cast<unsigned long long>(g_windowWaits.load()),
                  static_cast<double>(g_windowWaitTicks.load()) / g_ticksPerMs,
                  static_cast<unsigned long long>(stats.dueWaits), stats.dueWaitMs,
-                 static_cast<unsigned long long>(stats.dueTicks));
+                 static_cast<unsigned long long>(stats.dueTicks),
+                 static_cast<unsigned long long>(stats.reflectionHolds),
+                 static_cast<unsigned long long>(stats.reflectionSetups));
     log::Write(log::Level::info, text);
 }
 
@@ -1117,6 +1199,8 @@ Stats Read() noexcept {
     stats.guiDeferred = g_guiDeferred.load(std::memory_order_relaxed);
     stats.dueWaits = g_dueWaits.load(std::memory_order_relaxed);
     stats.dueTicks = g_dueTicks.load(std::memory_order_relaxed);
+    stats.reflectionHolds = g_reflectionHolds.load(std::memory_order_relaxed);
+    stats.reflectionSetups = g_reflectionSetups.load(std::memory_order_relaxed);
     const double perMs = g_ticksPerMs > 0.0 ? g_ticksPerMs : 1.0;
     stats.dueWaitMs = static_cast<double>(g_dueWaitTicks.load(std::memory_order_relaxed)) / perMs;
     stats.waitMs = static_cast<double>(g_waitTicks.load(std::memory_order_relaxed)) / perMs;

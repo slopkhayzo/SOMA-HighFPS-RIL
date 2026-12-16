@@ -59,6 +59,8 @@ constexpr std::array<Entry, static_cast<std::size_t>(Name::count)> kEntries{{
     // GOG 0x3B1090, Steam 0x3B90C0
     {"WantUpdate",
      "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B F2 48 8B D9"},
+    // GOG 0x3F2790, Steam 0x3FA600
+    {"RendererReflection", "48 89 5C 24 08 57 48 83 EC 20 48 8B 81 38 04 00"},
 }};
 
 std::array<std::uintptr_t, kEntries.size()> g_resolved{};

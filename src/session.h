@@ -37,6 +37,7 @@ struct Options {
     bool redirectSaves = true;
     std::wstring outputTrack;         // playback: this run's own track
     unsigned int recordSeconds = 0;   // record: stop after this long (0: F11)
+    unsigned int playTicks = 0;       // playback: stop after this many ticks (0: all)
     std::wstring autoInput;           // record: keys held on a schedule ("w:1-3,d:2-2.5")
     bool quitAfterRecord = true;
     // Record: wait in the running game for F11 instead of loading <base>.sav;

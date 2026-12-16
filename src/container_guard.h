@@ -30,6 +30,12 @@ struct Hooks {
     bool (*windowOpen)() = nullptr; // main thread: a released frame's culling or Setup still runs
     void (*waitWindow)() = nullptr; // main thread: blocks until that window has closed
     void (*updated)() = nullptr;    // render thread: the frame's container update has run
+    // Render thread: the main thread changes the containers again, so a
+    // container update now would race with it (a nested pass the release did
+    // not wait for). The update is skipped: in the stock game nothing moves
+    // between a frame's passes, so it would have nothing to re-file.
+    bool (*lateUpdate)() = nullptr;
+    bool releasesEarly = true; // Stage 1b: the update releases the main thread
 };
 
 struct Stats {
@@ -40,6 +46,7 @@ struct Stats {
     std::uint64_t waitTicks = 0;
     std::uint64_t queriesInWindow = 0; // per-node query tests on the main thread during a window
     std::uint64_t mainUpdates = 0;     // container updates on the main thread
+    std::uint64_t lateSkipped = 0;     // render-thread updates skipped as late
 };
 
 [[nodiscard]] bool Install(const pe::Image& image, std::uint32_t mainThreadId,

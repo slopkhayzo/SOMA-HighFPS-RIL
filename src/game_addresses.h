@@ -30,6 +30,7 @@ enum class Name {
     containerManagerUpdate, // cRenderableContainer_Manager slot 20
     containerMovedInsert,   // cRenderableContainer_Manager +0x10 slot 1
     wantUpdate,             // cLogicTimer::WantUpdate (is a tick due?)
+    rendererReflection,     // cRendererDeferred planar reflection pass
     count,
 };
 

@@ -4766,6 +4766,13 @@ void WriteCompactReport(const double interval,
             << rate(totals[3], previous[3]) << L" Hz; restoreFailures="
             << restoreFailures << L", invalid=" << invalid << L", capacity="
             << capacity;
+    if (renderthread::Installed()) {
+        // Reflection passes drawn on the render thread in this interval.
+        static std::uint64_t reflectionsBefore = 0;
+        const std::uint64_t reflections = renderthread::Read().reflectionSetups;
+        message << L"; reflections=" << (reflections - reflectionsBefore);
+        reflectionsBefore = reflections;
+    }
     if (g_mouseLookPreviewEnabled) {
         message << L"; mouseLook yaw="
                 << (g_lookYawDirect.load(std::memory_order_relaxed) ? 1 : 0)
@@ -6554,21 +6561,27 @@ bool Initialize(const target::RuntimeMappings& mappings,
                 lifetimes::SetDeletionObserver(&OnGuardedDeletion);
                 lifetimes::Arm(true);
             }
-            if (renderOptions.overlap && options.renderThreadOverlapCulling) {
+            // With any overlap: a render-thread container update after the
+            // release would race with the main thread (the guard skips it).
+            // With overlapped culling it is also the release point.
+            if (renderOptions.overlap) {
+                const bool culling = renderOptions.overlapCulling;
                 pe::Image containerImage{};
                 std::wstring containerError;
                 containers::Hooks hooks{};
                 hooks.windowOpen = []() { return renderthread::CullingWindowOpen(); };
                 hooks.waitWindow = []() { renderthread::WaitCullingWindow(); };
                 hooks.updated = []() { renderthread::ContainersUpdated(); };
+                hooks.lateUpdate = []() { return renderthread::LateContainerUpdate(); };
+                hooks.releasesEarly = culling;
                 if (!pe::Load(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)),
                               containerImage) ||
                     !containers::Install(containerImage, 0, renderthread::ThreadId(), hooks,
                                          containerError)) {
                     log::Write(log::Level::error,
-                               L"Overlapped culling off: container guard not installed: " +
-                                   containerError);
-                } else {
+                               std::wstring(culling ? L"Overlapped culling off: " : L"") +
+                                   L"container guard not installed: " + containerError);
+                } else if (culling) {
                     renderthread::SetBeforeRelease(&PreReleaseCaptures);
                     g_overlapCullingActive = true;
                 }

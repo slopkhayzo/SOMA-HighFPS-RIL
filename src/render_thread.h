@@ -73,6 +73,8 @@ struct Stats {
     std::uint64_t dueTicks = 0;        // ... in which a tick fell due: it ran on time
     double dueWaitMs = 0.0;
     std::uint64_t guiDeferred = 0;     // cGui post-swap handlers deferred
+    std::uint64_t reflectionHolds = 0;  // releases held past setup for a reflection pass
+    std::uint64_t reflectionSetups = 0; // reflection passes that reached their setup
     double waitMs = 0.0;            // main: waiting for handed-over calls
     double renderMs = 0.0;          // render thread: cScene::Render
     double switchMs = 0.0;          // context moves, both ways
@@ -107,6 +109,10 @@ void SetBeforeRelease(BeforeReleaseFn callback) noexcept;
 void WaitCullingWindow() noexcept;
 // Render thread: the frame's container update has run (the release point).
 void ContainersUpdated() noexcept;
+// Render thread, with Overlap: a container update in a scene whose window has
+// already closed (the main thread changes the containers again). The
+// reflection hold should leave none; the container guard skips one if seen.
+[[nodiscard]] bool LateContainerUpdate() noexcept;
 // Main thread, right before cScene::Render is handed over (render mode only):
 // what the frame needs from game state that the render thread must not touch
 // (the interpolated camera's frustum, Phase 5).

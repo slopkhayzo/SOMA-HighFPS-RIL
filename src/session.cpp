@@ -1255,6 +1255,10 @@ void OnFrame() noexcept {
                 Finish(objects, L"playback stopped by the game");
             } else if (remaining == 0) {
                 Finish(objects, L"played");
+            } else if (g_options.playTicks != 0 &&
+                       g_tick >= static_cast<std::int32_t>(g_options.playTicks)) {
+                Finish(objects, L"played (cut at " + std::to_wstring(g_options.playTicks) +
+                                    L" ticks)");
             } else if (remaining != g_lastRemaining) {
                 g_lastRemaining = remaining;
                 g_lastProgress = now;

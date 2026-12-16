@@ -247,6 +247,8 @@ LoadResult Load(const std::wstring& path) {
                              sessionOptions.startTimeoutSeconds, result.error) ||
         !ReadBoundedUnsigned(path, L"Session", L"RecordSeconds", 0, 0, 86400,
                              sessionOptions.recordSeconds, result.error) ||
+        !ReadBoundedUnsigned(path, L"Session", L"PlayTicks", 0, 0, 100000000,
+                             sessionOptions.playTicks, result.error) ||
         !ReadBoundedUnsigned(path, L"Session", L"CaptureSeconds", 0, 0, 3600,
                              sessionOptions.captureSeconds, result.error) ||
         !ReadBool(path, L"Session", L"RedirectSaves", true, sessionOptions.redirectSaves,
