@@ -18,6 +18,18 @@ What it smooths
 - Physics-driven skeletons such as hanging cables
 - Menu, pause-menu, and terminal mouse cursors
 
+Smoother frame pacing
+---------------------
+The game draws on a thread of its own, so frames that fall on a simulation
+step no longer take longer than the others. The next step is simulated while
+the current frame is still being drawn. Simulation timing is unchanged. To go
+back to 1.1.0's behaviour, set Enabled = false under [RenderThread].
+
+Also fixed
+----------
+- A freeze of the original game, usually among many moving objects: two
+  physics jobs could sort the same list at once and hang the game for good.
+
 Requirements
 ------------
 - SOMA for Windows, GOG or Steam (Soma.exe or Soma_NoSteam.exe). At startup

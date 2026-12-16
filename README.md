@@ -12,10 +12,10 @@ High-frame-rate presentation fix for the 64-bit Windows build of SOMA.
 
 SOMA simulates at 60 Hz and normally draws at the same rate. This plugin lets
 the game present at the display rate and interpolates what is drawn between
-simulation ticks. Simulation timing, physics, scripts, AI, animation events,
-and audio are not changed.
+simulation ticks. Simulation timing is not changed: physics, scripts, AI,
+animation events, and audio keep their 60 Hz step.
 
-Version `1.1.0` covers:
+Version `1.2.0` covers:
 
 - render unlock through the engine's own `LimitFPS` gate;
 - camera interpolation, including matrix-mode authored cameras;
@@ -23,10 +23,20 @@ Version `1.1.0` covers:
 - first-person hands, held tools, and attached objects;
 - rigid props of any body count, script-moved props, and skinned props;
 - agent skeletal animation and skeleton-physics (ragdoll) props;
-- menu, pause-menu, and terminal cursors.
+- menu, pause-menu, and terminal cursors;
+- rendering on a thread of its own (`[RenderThread]`), so frames that fall on a
+  simulation tick no longer take longer than the others, with the next tick
+  and the renderer's visibility pass overlapping the current frame;
+- a fix for a freeze of the original game in `newton.dll`, where two physics
+  ray-cast jobs could sort the same list at once (`PhysicsFreezeFix`).
 
 Not covered: particles, screen effects, and mouse look with the game's Smooth
 Mouse option enabled.
+
+With the render thread on, the simulation keeps its 60 Hz step and timing, but
+state the renderer reads or applies may be a tick later than in the original
+game. Replays of recorded input can drift slightly from an unpatched run as a
+result. `Enabled = false` under `[RenderThread]` restores 1.1.0's behaviour.
 
 Supported executables: the GOG `Soma.exe`, and the Steam `Soma.exe` and
 `Soma_NoSteam.exe` (the latter is identical to the GOG executable). The Steam

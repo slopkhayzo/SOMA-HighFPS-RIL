@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SOMAFpsFix
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "High-frame-rate presentation fix for SOMA"
     LANGUAGES C CXX
 )
